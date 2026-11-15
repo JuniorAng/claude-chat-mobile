@@ -31,6 +31,11 @@ export function createDesktopRail({
     return node;
   }
 
+  // row() 对空值返回 null（空行不画），appendChild(null) 会抛——而 status_line 在「没有活的实例」时
+  // （新会话页、空工作区）本来就不带 model：那条 payload 一定会到这里。抛在 status_line/instances
+  // 的 handler 里会静默中断整条派发（setInstances 后半段不再执行，新会话页就不跟着 cwd 变了）。
+  const push = (parent, node) => { if (node) parent.appendChild(node); };
+
   function empty(text) {
     const node = el('<div class="rail-empty"></div>');
     node.textContent = text;
@@ -51,21 +56,21 @@ export function createDesktopRail({
       badge.classList.toggle('hidden', !chip);
     }
     if (!p) { body.appendChild(empty(t('暂无状态'))); return; }
-    body.appendChild(row(t('模型'), p.model));
+    push(body, row(t('模型'), p.model));
     if (p.ctx && Number.isFinite(p.ctx.usedPercent)) {
       const left = formatStatuslineCtxLeft(p.ctx);
-      body.appendChild(row(t('上下文'), `${p.ctx.usedPercent}%${left ? ` · ${left}` : ''}`));
+      push(body, row(t('上下文'), `${p.ctx.usedPercent}%${left ? ` · ${left}` : ''}`));
     }
     if (p.git?.branch) {
       let b = p.git.branch;
       if (p.git.staged) b += ` +${p.git.staged}`;
       if (p.git.modified) b += ` !${p.git.modified}`;
       if (p.git.untracked) b += ` ?${p.git.untracked}`;
-      body.appendChild(row('Git', b));
+      push(body, row('Git', b));
     }
     const rate = p.rate?.fiveHour && Number.isFinite(p.rate.fiveHour.usedPercent)
       ? `5h ${Math.round(p.rate.fiveHour.usedPercent)}%` : null;
-    if (rate) body.appendChild(row('额度', rate, p.rate.fiveHour.usedPercent >= 90 ? 'text-danger' : ''));
+    if (rate) push(body, row('额度', rate, p.rate.fiveHour.usedPercent >= 90 ? 'text-danger' : ''));
   }
 
   // ── 2. 其他工作区：除当前查看实例之外还开着的会话，点一下就切过去 ──
