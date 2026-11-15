@@ -14,7 +14,7 @@ import '../../setup/require-disposable-env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, realpathSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import { tmpdir } from 'node:os';
 import { io as ioClient } from 'socket.io-client';
 import { spawnServer, killServer } from '../../integration/_spawn-server.mjs';
@@ -91,11 +91,17 @@ test.after(async () => {
   if (root) rmSync(root, { recursive: true, force: true }); // safe-rm: mkdtemp 一次性目录
 });
 
-test('浏览：只回名字，已连接的那个标出来', async () => {
+test('浏览：只回名字与绝对路径，已连接的那个标出来', async () => {
   const res = await emit('folders:browse', { path: 'code' });
   assert.equal(res.ok, true, JSON.stringify(res));
   assert.equal(res.home, home);
-  assert.deepEqual(res.entries, [{ name: 'a', reason: 'already_connected' }, { name: 'b', reason: null }]);
+  assert.equal(res.path, join(home, 'code'), '回执里是绝对路径：家目录外的位置用相对路径表达不了');
+  assert.equal(res.parent, home);
+  assert.ok(Array.isArray(res.roots) && res.roots.length > 0, '没有盘符列表，手机上就跳不到 D:');
+  assert.deepEqual(res.entries, [
+    { name: 'a', path: a, reason: 'already_connected' },
+    { name: 'b', path: b, reason: null },
+  ]);
 });
 
 test('添加：ack 带回生效后的列表、广播跟上、原有条目原样保留、留审计，新目录立刻可用', async () => {
@@ -124,6 +130,23 @@ test('不能加的一律拒绝，配置文件逐字节不变', async () => {
   assert.deepEqual(violations('folders:browse'), [], '成功的浏览被记成了越界');
 });
 
+test('浏览与添加：家目录之外的绝对路径（Windows 上从盘符进 D: 的那条路）', async () => {
+  const elsewhere = join(root, 'elsewhere');
+  const proj = join(elsewhere, 'proj');
+  mkdirSync(proj, { recursive: true });
+  const browsed = await emit('folders:browse', { path: elsewhere });
+  assert.equal(browsed.ok, true, JSON.stringify(browsed));
+  assert.equal(browsed.path, elsewhere);
+  assert.deepEqual(browsed.entries.map(e => e.name), ['proj']);
+  assert.equal(browsed.entries[0].path, proj);
+  const res = await emit('folders:add', { path: proj });
+  assert.equal(res?.ok, true, `家目录之外的目录加不进来：${JSON.stringify(res)}`);
+  assert.ok(res.dirs.includes(proj));
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).WORKDIRS.at(-1), proj, '写进文件却没生效 = 假成功');
+  // 磁盘根仍然不能加
+  assert.deepEqual(await emit('folders:add', { path: parse(home).root }), { ok: false, error: 'root' });
+});
+
 // 「在这里开始会话」也用在已经连着的文件夹上：再点一次不该报错，也不该把同一个目录再写一遍。
 test('添加已经连着的文件夹：照常成功、标明没有新加，配置逐字节不变，不再记一条扩授权面的审计', async () => {
   const before = readFileSync(configPath, 'utf8');
@@ -135,6 +158,22 @@ test('添加已经连着的文件夹：照常成功、标明没有新加，配�
   assert.ok(res.dirs.includes(a));
   assert.equal(readFileSync(configPath, 'utf8'), before, '同一个目录被再写了一遍');
   assert.equal(connectedRows(), rowsBefore);
+});
+
+// 既有条目坏了不该把「添加」永久卡死：更早的盘符浏览在 Windows 上写下过 "C:" / "D:" 这类盘符相对
+// 别名（整表重校验于是每次添加都只报「收到：C:」，而手机上没有一个入口能改它）。添加只校验这次新增
+// 的一条；坏条目读侧 warn-skip，且原样留在配置里——添加不是清理配置。
+test('添加：配置里已有非法条目时，新目录照样加得进去', async () => {
+  const srv = await startWith([{ path: a, sessionLimit: 9 }, 'C:']);
+  try {
+    const res = await emitOn(srv.s, 'folders:add', { path: 'code/b' });
+    assert.equal(res?.ok, true, `既有坏条目把添加卡死了：${JSON.stringify(res)}`);
+    assert.deepEqual(res.dirs, [a, b], '非法条目读侧应 warn-skip，不该混进白名单');
+    assert.deepEqual(JSON.parse(readFileSync(srv.cfg, 'utf8')).WORKDIRS, [{ path: a, sessionLimit: 9 }, 'C:', b],
+      '既有条目被顺手删了：添加不是清理配置');
+  } finally {
+    await srv.stop();
+  }
 });
 
 // 禁区清单在组装根里拼（~/.claude、CCM 数据目录、scratch 根）。S1 的判据用例是自己把清单传进去的——
