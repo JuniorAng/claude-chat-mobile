@@ -1297,7 +1297,6 @@ export const EN_DICT = Object.freeze({
   '其他工作区': 'Other workspaces',
   '没有其他打开的会话': 'No other open sessions',
   '暂无状态': 'No status yet',
-  '上下文': 'Context',
   '空闲': 'Idle',
   '额度': 'Usage',
   '没有后台任务': 'No background tasks',
