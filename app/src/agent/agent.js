@@ -458,7 +458,7 @@ function toolResultRaw(toolName, structured, content) {
 }
 
 export class AgentSession {
-  constructor({ instanceId, resumeId, cwd, claudeBin, model, permissionMode, effort, ultracode = false, effortAuto = false, idleTimeoutMs, instanceIdleReclaimMs, approvalTtlMs, slashQuietNoticeMs, onEvent, onSessionId, onExit, onUsage, onBgTaskChange, onStateSettled, onCwdChanged, onEffortEffective, onQuotaWall, onSessionWritesLost, historicalCostUsd, resolvedEnv, worktreeSettingsPath, transcriptBaseDir, claudeGlobalConfigPath, ephemeral = false }) {
+  constructor({ instanceId, resumeId, cwd, claudeBin, model, permissionMode, effort, ultracode = false, effortAuto = false, idleTimeoutMs, instanceIdleReclaimMs, approvalTtlMs, slashQuietNoticeMs, onEvent, onSessionId, onExit, onUsage, onBgTaskChange, onStateSettled, onCwdChanged, onEffortEffective, onQuotaWall, onSessionWritesLost, onTurnEnded, onCliIdle, historicalCostUsd, resolvedEnv, worktreeSettingsPath, transcriptBaseDir, claudeGlobalConfigPath, ephemeral = false }) {
     // 台阶3：进程内唯一、永不变的实例句柄。前端按 viewingInstanceId 分流（新会话 init 前
     // sessionId=null，故分流/路由用 instanceId 而非 sessionId）。server 生成并传入（instance-manager 的 nextId）。
     this.instanceId = instanceId;
@@ -487,6 +487,8 @@ export class AgentSession {
     // (wall) => void，主循环撞上 rate_limit 墙时上报给 server 的自动续跑调度（server/auto-continue.js）。
     // 只交事实不做判定：判定在 agent/quota-auto-continue.js 的 planQuotaWall，这里的三个字段是它的输入。
     this.onQuotaWall = onQuotaWall;
+    this.onTurnEnded = onTurnEnded;   // (facts) => 'release' | 'hold' | undefined：账面归零时报这一轮的结局（消息排队）
+    this.onCliIdle = onCliIdle;       // () => void：CLI 报 session_state_changed:idle，它真的闲了（消息排队）
     this.onSessionWritesLost = onSessionWritesLost; // 磁盘满写丢的上报，见 _reportSessionWritesLost
     this._turnOrigin = null;            // 本轮由谁发起：'human' | 'auto-continuation' | 'task-notification'（合成轮）
     this._turnHadOutput = false;        // 本轮是否已有真模型输出——续跑后「一个字没产出又撞墙」才算空转
@@ -1030,7 +1032,7 @@ export class AgentSession {
   // F1：model 变化时调 setModel()（SDKUserMessage.model 被 CLI 忽略，此为唯一有效切换路径）
   // E17：opts.displayText/attachments——附件场景下 text=注入路径后的 promptText（送 SDK），
   // displayText=原文（气泡 + 会话标题，不含路径），attachments=去完整 data 的元数据（含小 thumb）。
-  // 排队已移除（2026-07-30）：一轮跑完才收下一条。三层各一道闸——前端提示 / 服务端拒绝 / 这里兜底。
+  // CLI 侧排队已移除（2026-07-30）：一轮跑完才收下一条。三层各一道闸——前端提示 / 服务端拒绝 / 这里兜底。
   async send(text, model, opts = {}) {
     if (this.pendingTurns >= 1) {
       this.emit('system', { message: '当前任务运行中，请等待完成' });
@@ -1078,6 +1080,9 @@ export class AgentSession {
     if (this.effortAuto && !this._autoAsserted) await this._reassertEffort();
 
     if (this.disposed) return false; // S3：setModel 的 await 间隙实例可能已被 dispose，勿再往弃用实例排队
+    // 排队释放的最后一道：上面的 setModel 可能等到控制超时，这期间用户可能点了停止或取回了这条。
+    // 从这里到入队全程同步，所以「没被取消」和「进了队列」是同一刻的事。
+    if (opts.shouldSend && !opts.shouldSend()) return false;
     // 双重检查：setModel / 补发是 await 让出点，间隙内其他 send 可能已经开了一轮
     if (this.pendingTurns >= 1) {
       this.emit('system', { message: '当前任务运行中，请等待完成' });
@@ -1157,12 +1162,23 @@ export class AgentSession {
   // 在途轮 settle 槽：与 pendingTurns 配平。forceSettled 槽吸收「已 force 清账后迟到的 result」。
   // msgUuid：本轮消息透传给 CLI 的 uuid（send 路径有；合成轮/后台任务这类无对应用户消息的槽为 null）。
   // result 上的 user_message_uuid 就是它，据此精确出槽，见 _settleOneResultTurn。
+  // cliQueued：CLI 报过 queued、还没报 started，见 _noteCommandLifecycle。
   _openTurnSlot(msgUuid = null) {
     this._interruptedBy = null; // 配对 result 可能永不到（见 _armInterruptSettleWatchdog），不能带进新一轮
     this._deniedNoticed.clear();
     const id = ++this._turnIdSeq;
-    this._openTurns.push({ id, forceSettled: false, msgUuid });
+    this._openTurns.push({ id, forceSettled: false, msgUuid, cliQueued: false });
     return id;
+  }
+
+  // CLI 对每条用户消息报 queued → started → completed（2.1.318 实测，本地命令也一样），command_uuid
+  // 就是 send 自打的 uuid。这里只认一件事：这条消息是不是还排在 CLI 队列里。排着的消息不可能产出 result，
+  // 而 CLI 自己起的轮（后台任务汇报、Monitor 事件）的 result 不带 uuid，靠这一位才分得开，见 _settleOneResultTurn。
+  // 不记 started/completed 的时序：completed 可能早于 result（消息在工具边界并进当前轮时实测如此），
+  // 结算只认 result。没有这些帧的 CLI 永远不置位，行为退回 FIFO。
+  _noteCommandLifecycle(msg) {
+    const slot = this._openTurns.find(s => s.msgUuid === msg.command_uuid);
+    if (slot) slot.cliQueued = msg.state === 'queued';
   }
 
   _forceSettleOpenTurns() {
@@ -1191,7 +1207,11 @@ export class AgentSession {
   //     2.1.225）在**正常完成**时逐字节等于本仓 send 自打并透传的 uuid；**被 interrupt 时是 undefined**。
   //  ② 判定为中断、但没有 uuid → 跳过 force 槽，消第一个真槽。依据：中断只可能中断「正在跑的那一轮」，
   //     不可能对应一个已被 force 清账、正等着迟到 result 的槽。这条专治 ① 覆盖不到的中断路径。
-  //  ③ 都不适用（合成轮、后台任务、旧 CLI 不发这些字段）→ 回落原来的 FIFO shift，语义不变。
+  //  ③ 都不适用（合成轮、后台任务、旧 CLI 不发这些字段）→ 回落 FIFO，语义不变。
+  //
+  // ② ③ 都跳过 cliQueued 的槽：还排在 CLI 队列里的消息不可能产出 result。没有 uuid 的 result 可能属于
+  // CLI 自己起的轮（后台任务汇报、Monitor 事件），汇报轮等首字节期间账面是 0，发送闸放行，人发的这条
+  // 就排在它后面。全部槽都在排队时这条 result 不结算任何槽（applied:false）。
   //
   // terminalReason 只用于判 ②，取值同 wasInterrupted：本仓的 _awaitingInterruptResult 只说明
   // 「我发过 interrupt」，CLI 的 aborted_* 才是「它确实被腰斩了」，两源取或。
@@ -1222,16 +1242,18 @@ export class AgentSession {
         return { applied: true, forceSettled: false };
       }
     }
-    // ② 中断且无 uuid：跳过 force 槽消第一个真槽（中断不可能对应已放弃的槽）
+    // ② 中断且无 uuid：跳过 force 槽消第一个真槽（中断不可能对应已放弃的槽，也不可能对应还没开跑的）
     if (this._awaitingInterruptResult || (terminalReason?.startsWith('aborted_') ?? false)) {
-      const idx = this._openTurns.findIndex(s => !s.forceSettled);
+      const idx = this._openTurns.findIndex(s => !s.forceSettled && !s.cliQueued);
       if (idx >= 0) {
         this._openTurns.splice(idx, 1);
         this.pendingTurns = Math.max(0, this.pendingTurns - 1);
         return { applied: true, forceSettled: false };
       }
     }
-    const t = this._openTurns.shift();
+    const idx = this._openTurns.findIndex(s => !s.cliQueued);
+    if (idx < 0 && this._openTurns.length) return { applied: false, forceSettled: false }; // 全在排队：这是 CLI 自己起的轮
+    const [t] = idx < 0 ? [] : this._openTurns.splice(idx, 1);
     if (!t) {
       // 无槽（旧单测只改 pendingTurns / SDK 多吐 result）：回落旧语义，防负值
       this.pendingTurns = Math.max(0, this.pendingTurns - 1);
@@ -3318,6 +3340,16 @@ export class AgentSession {
           }
           if (msg.patch?.is_backgrounded === true) this._dropForegroundTask(updatedTaskId);
           this.bgTaskPatch(updatedTaskId, msg.patch);
+        } else if (msg.subtype === 'session_state_changed') {
+          // sdkChildEnv 打开的帧。idle 表示 CLI 真的闲了：汇报轮紧跟时 result 后不报，通知并进当前回合时立刻报，
+          // 后台子 agent 跑完才报（2.1.318 实测）。只有排队用它判断能不能发下一条，running 用不上。
+          if (msg.state === 'idle') {
+            try {
+              this.onCliIdle?.();
+            } catch (err) {
+              console.error('[agent] onCliIdle 回调异常（已隔离，不影响会话）:', err?.message || err);
+            }
+          }
         } else if (msg.subtype === 'task_started') {
           // 后台任务开始：background_tasks_changed 全量快照紧邻投递、已覆盖新增，故【增删】不在此处理——
           // 也不落 else 兜底刷「未映射 system 子类型」交互日志（每个后台任务都会发）。
@@ -3781,7 +3813,7 @@ export class AgentSession {
         // 前缀判定 + 原样透传，正是为此；旧 CLI 不发这个字段 → null，各判据自动退回原样。
         const terminalReason = typeof msg.terminal_reason === 'string' ? msg.terminal_reason : null;
         // settle 槽：uuid 精确出槽 → 中断跳过 force 槽 → FIFO 回落，三路见 _settleOneResultTurn
-        this._settleOneResultTurn(msg.user_message_uuid, terminalReason);
+        const settled = this._settleOneResultTurn(msg.user_message_uuid, terminalReason);
         // 本轮收表：账面仍有在途轮（后台任务合成轮等）→ 立即重开；否则清零（status_line 不再带 turn 段）
         if (this.pendingTurns > 0) { this.turnStartedAt = Date.now(); } else { this.turnStartedAt = null; }
         this.turnOutputTokens = 0;
@@ -3809,6 +3841,18 @@ export class AgentSession {
         const approvalExpired = this._approvalExpiredInTurn;
         this._approvalExpiredInTurn = false;
         this._clearInterruptSettleWatchdog(); // 配对 result 已到：撤销兜底，否则悬挂计时会误清后续轮次的账
+        // 同步回调、排在 emit('result') 之前：推送和建议条要据此决定。applied:false 是迟到的强制结算 result，
+        // 或 CLI 自己起的轮的 result 而人发的消息还排在后面，都不算这一轮结束。包 try 理由同 onQuotaWall。
+        let queuedNext = false;
+        if (settled.applied && this.pendingTurns === 0) {
+          try {
+            queuedNext = this.onTurnEnded?.({
+              isError: !!msg.is_error, interrupted: wasInterrupted, approvalExpired, terminalReason,
+            }) === 'release';
+          } catch (err) {
+            console.error('[agent] onTurnEnded 回调异常（已隔离，不影响会话）:', err?.message || err);
+          }
+        }
         diagLog.record(this.logKey(), 'queue', 'turn_settled', {
           pendingTurnsAfter: this.pendingTurns, wasInterrupted, interruptedBy, isError: !!msg.is_error, durationMs: msg.duration_ms,
           terminalReason, // 排障时能直接看到 CLI 的死因，不必再从消息形态倒推
@@ -3825,6 +3869,7 @@ export class AgentSession {
           ...(interruptedBy ? { interruptedBy } : {}), // user / system:idle-watchdog / cli
           ...(approvalExpired ? { approvalExpired: true } : {}), // 本轮有审批等到过期（推送据此改说「审批已过期」）
           ...(terminalReason ? { terminalReason } : {}), // CLI 权威死因；旧 CLI 无此字段时整个不带
+          ...(queuedNext ? { queuedNext: true } : {}), // 排队的消息马上开跑：这不是「任务完成」，不推不响
         });
         // 下一步建议：**必须在 emit('result') 之后**且 fire-and-forget——它有一次网络往返，
         // 挂在结算路径上会把每一轮的收尾都拖慢一整个 RTT（前端的 busy→idle 也跟着晚）。
@@ -3832,7 +3877,7 @@ export class AgentSession {
         void this.maybeSuggest({
           isError: !!msg.is_error,
           interrupted: wasInterrupted,
-          enabled: process.env.CCM_PROMPT_SUGGESTION !== '0',
+          enabled: process.env.CCM_PROMPT_SUGGESTION !== '0' && !queuedNext, // 下一轮马上开始，这条建议注定被丢弃
         }).catch(() => {});
         const { model: modelStr, effort: effortStr, permissionMode: permStr } = this.logMeta(); // 统一解析，消除与 send 的漂移
         const durationStr = `[result] ${msg.subtype} duration=${msg.duration_ms}ms`; // model/effort/permission 走独立 chip 字段，不再进文本
@@ -3843,6 +3888,10 @@ export class AgentSession {
         this.sawTextDelta = false;
         break;
       }
+
+      case 'command_lifecycle':
+        this._noteCommandLifecycle(msg);
+        break;
 
       case 'rate_limit_event': {
         // 只有 rejected 才上屏——额度真耗尽、下一条消息发不出去，用户必须知道。

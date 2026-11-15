@@ -7,12 +7,15 @@ const FILES = [
   'app.js',
   'app/console-modal.js',
   'app/service-status.js',
+  'app/context-panel.js',
   'app/statusline-view.js',
   'app/empty-surfaces.js',
   'app/session-sidebar.js',
   'app/composer-controls.js',
   'app/message-actions.js',
+  'app/session-outputs.js',
   'app/keyboard-inset.js',
+  'app/header-menu.js',
 ];
 
 export function readAppJsSource() {

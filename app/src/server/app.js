@@ -29,10 +29,11 @@ import { resolveFreshPrefs, resolveResumeEffort, defaultsFromEffectiveSettings, 
 import * as sessions from '../sessions/sessions.js';
 import * as readState from '../sessions/read-state.js';
 import * as folderOrder from '../sessions/folder-order.js';
+import { savedEnvironments } from '../sessions/saved-environments.js';
 import { getSessionHistoryWithTotal, historyPage, externalHistoryExtent, readSubagentFlow, listSessionsPage, listSessionsByIds, sessionFileExists, sessionExistsInWorkspace, sessionFileMtime, getProjectDir, invalidateListCache, readLastPermissionMode, readLastAssistantModel, peekSessionListTitleTimed, classifyTranscriptTail, readTranscriptTailEntries, readLastCustomTitle, isSafeSessionId } from '../sessions/history.js';
 import { createSessionRenamer, sanitizeSessionTitle } from '../sessions/session-rename.js';
 import * as diagLog from '../agent/diag-log.js';
-import { notificationForEvent, notificationForCliHook, notificationForDeviceRequest, ntfyMetaFor, throttleNotify, clearNotifyPending, NOTIFY_CATEGORY, DEVICE_NOTIFY_KEY, DEVICE_NOTIFY_INTERVAL_MS, STALL_NOTIFY_INTERVAL_MS, isValidPushSubscription, hasForegroundApprovedClient, shouldNotifyBackgroundRunning, notificationForBackgroundRunning, notifyHasClientsAtSend } from '../ops/notifications.js';
+import { notificationForEvent, notificationForCliHook, notificationForDeviceRequest, notificationForQueuedHeld, ntfyMetaFor, throttleNotify, clearNotifyPending, NOTIFY_CATEGORY, DEVICE_NOTIFY_KEY, DEVICE_NOTIFY_INTERVAL_MS, STALL_NOTIFY_INTERVAL_MS, isValidPushSubscription, hasForegroundApprovedClient, shouldNotifyBackgroundRunning, notificationForBackgroundRunning, notifyHasClientsAtSend } from '../ops/notifications.js';
 import { decideHookEventActions, resolveHookDirs, readHooksInstallState } from '../ops/cli-hooks-bridge.js';
 import { startLogTerminal, stopLogTerminalSync } from '../ops/log-terminal.js';
 import { createHooksInbox } from './hooks-inbox.js';
@@ -62,7 +63,7 @@ import { buildWebStatusLine, buildCliStatusLine, projectNameFromCwd, getFallback
 import { encodeQr } from '../shared/qrcode.js';
 import { resolvePublicTarget, isProxyFronted } from '../shared/public-target.js';
 import { readCliStatusSnapshot, readStatuslineInstallState, selectStatusOwner, selectStatusReplay, selectStatusSource, setupFailureCode } from '../ops/cli-statusline-bridge.js';
-import { validateAttachments, saveAttachments, buildPromptText, toEventMeta, locateStoredAttachment } from '../files/uploads.js';
+import { validateAttachments, saveAttachments, locateStoredAttachment } from '../files/uploads.js';
 import * as interactionLog from '../agent/interaction-log.js';
 import {
   cliDefaultsModelSignature,
@@ -82,10 +83,10 @@ import { PREAUTH_MAX_BUFFER_BYTES, grantAuthedBufferLimit } from '../auth/preaut
 import { onAuthResult, freshState, gateCheck, rlSourceKey, clientSourceAddress, authRejection, shouldTrustCfConnectingIp, shouldTrustForwardedFor, shouldBypassDeviceApproval } from '../auth/rate-limiter.js';
 import { deriveLatches } from './instance-latches.js';
 import { deriveAttention } from '../sessions/attention.js';
-import { listTerminalSessionStates, listTerminalSessionStatesOrNull, applyTerminalStatesToSessions, hasBusyTerminalSessionForCwd, hasWaitingTerminalSessionForCwd, hasTerminalSessionOverlapping, findBlockingLiveAgent, readSessionRegistry } from '../sessions/session-registry.js';
+import { listTerminalSessionStates, listTerminalSessionStatesOrNull, applyTerminalStatesToSessions, hasBusyTerminalSessionForCwd, hasWaitingTerminalSessionForCwd, hasTerminalSessionOverlapping, findBlockingLiveAgent, liveHolderNotice } from '../sessions/session-registry.js';
 import {
-  resumeDivergence, readResumeEntries, gateResumeDivergence,
-  snapshotResumeTranscript, startResumeDivergence, awaitResumeDivergence,
+  resumeDivergence, readResumeEntries,
+  snapshotResumeTranscript, startResumeDivergence,
 } from '../sessions/resume-anchor.js';
 import { planRewind, planFork, describeRewindBlocker, readSessionEntries, rewindOutcomeVerdict, createRewindLocks, extractPromptText, listRewindCandidates, rewindStepsFor, rewindConfirmBlocked } from '../sessions/rewind-plan.js';
 import { listDir, openInScope, readFile as browseReadFile, writeFileInScope } from '../files/file-browse.js';
@@ -102,7 +103,6 @@ import {
   shouldClaimViewingAfterSwap,
   shouldClaimViewingAfterLazyOpen,
   canDeleteSessionGuard,
-  externalDirtyBusyNack,
   resolveEffortBroadcast,
   createComposeRegistry,
 } from './instance-routing.js';
@@ -111,6 +111,7 @@ import { watch } from 'node:fs';
 import { DEFAULT_SESSION_LIMIT, MAX_LIVE_SESSIONS, sessionListWindow, fitSessionPage, showMoreCount, resolveWorkdirs, resolveGoneWorktreeParent, resolveWorkdirsFilePath, resolveWorkdirSource, resolveEnvPrimaryWorkdir, pickPrimaryWorkdir, createWorkdirStatus, normalizeWorkdirEntries, planRemoveMissingWorkdirEntries } from '../sessions/workdirs.js';
 import { resolveAuthorizedCwd, isWithin } from '../sessions/folder-access.js';
 import { readTranscriptImage, readTranscriptToolResult } from '../sessions/transcript-image-read.js';
+import { readSessionOutputs } from '../sessions/session-outputs.js';
 import { parseImageRef, checkImagePayload } from '../shared/transcript-image.js';
 import { composeProjects, createProjectIndex, discoverSubProjects, hasScratchSessions, projectActivityMs } from '../sessions/projects.js';
 import { createScratchAllocator, removeScratchWorkspace } from '../sessions/scratch-workspaces.js';
@@ -152,9 +153,14 @@ import { isInstanceBeingWatched, resolveUnreadDelta, unreadOnEntryForSync } from
 import { createSocketEventRegistrar, registerSocketConnection } from './socket.js';
 import { createMirrorEngine } from './mirror-engine.js';
 import { createAutoContinue } from './auto-continue.js';
+import { createSendGate } from './send-gate.js';
+import { heldNeedsAttention } from '../agent/queued-message-policy.js';
+import { createMessageQueue } from './message-queue.js';
 import { registerFileSocketHandlers, OUT_OF_SCOPE_ERROR } from './socket-files.js';
 import { registerFileTicketRoute } from './file-ticket-route.js';
 import { registerFolderSocketHandlers } from './socket-folders.js';
+import { registerEnvironmentSocketHandlers } from './socket-environments.js';
+import { registerContextSocketHandlers } from './socket-context.js';
 import { CLAUDE_PROJECTS_DIR, claudeHome } from '../shared/claude-home.js';
 import { appendRegularFileSync } from '../shared/regular-file.js';
 
@@ -691,8 +697,8 @@ const routeCwd = (cwd, { tier = 'open' } = {}) => {
   if (isNoFolderKey(target)) return explicit ? null : target;
   if (!explicit) return null; // 缺省目标不在当前授权里：拒，但不记越界——那不是请求方给的值
   // 已连接的文件夹（或其下的 worktree）运行中被删掉：配置要到重启 / 热加载才剔掉它，在那之前抽屉每 12 秒
-  // 对它发一次 session:list。照样拒，但那是「已经不在了」不是越界尝试——记了就是每小时 300 条，
-  // 几小时把环形审计里真正的安全记录挤光（2026-10-17、10-29 生产实况）。
+  // 对它发一次 session:list。照样拒，但那是「已经不在了」不是越界尝试——记了就是每个文件夹每小时 300 条
+  // （2026-10-17 生产两个文件夹 6.4 小时 3696 条，盖住了面板），不到一天就能写满环形审计，开始轮转掉真正的安全记录。
   if (isMissingInScope(cwd, workDirs) || isUnderVanishedRoot(cwd, workDirs)) return null;
   console.warn(`[scope] 越界工作目录请求被拒：${cwd} 不在已连接的文件夹里`);
   // 最小审计记录：routeCwd 调用点分散、多数无 socket 上下文可传 actor，此处 actor 留空——
@@ -1290,9 +1296,14 @@ function computeNeedsYou() {
     }
     sessionViews.push({ sessionId: a.sessionId, cwd: a.cwd, title, lastActiveAt, status, awaitingSince });
   }
-  const { needsYou } = deriveAttention(sessionViews, pendingApprovals);
+  // ③未发送：实例退出后条目还在，从排队模块取，不从 agents 投影。用户自己点的停止、关闭不进（heldNeedsAttention）。
+  const queuedHeld = messageQueue.snapshot()
+    .filter(e => e.state === 'held' && heldNeedsAttention(e.reason))
+    .map(e => ({ sessionId: e.sessionId, cwd: e.cwd, title: sessions.getSession(e.sessionId)?.title ?? null, heldAt: e.heldAt, instanceId: e.instanceId }));
+  const { needsYou } = deriveAttention(sessionViews, pendingApprovals, queuedHeld);
   // instanceId 是纯函数契约之外的接线专用字段（前端深链需要，复用 applyDeepLink({instanceId,sessionId,cwd})）。
-  return needsYou.map(item => ({ ...item, instanceId: instanceIdBySessionId.get(item.sessionId) ?? null }));
+  // 未发送条目的实例可能已退出：退回排队时的实例号，深链按 sessionId 切过去（resolveDeepLinkTarget），不能给 null。
+  return needsYou.map(item => ({ ...item, instanceId: instanceIdBySessionId.get(item.sessionId) ?? item.instanceId ?? null }));
 }
 // 服务状态可见性（与上面 computeNeedsYou 的注意力不对称是不同的轴，不混入其判定）：
 // "ccm 这个服务本身有没有出过岔子"——判定化信号，全部带时效窗自动退场（不做不衰减的常驻布尔）：
@@ -1464,7 +1475,7 @@ function instancesPayload() {
       // 是否有活的后台任务（≠ busy：前台轮 busy 但无后台任务时为 false）——前端据此收敛进度横幅可见性：
       // 当前查看实例 bgActive=false 即隐藏横幅，统一覆盖「切会话/TTL 清/完成/前台轮残留」所有隐藏场景（权威状态驱动，非零散事件）。
       bgActive: a.hasBgTasks?.() || false,
-      // 排队已移除（2026-07-30）：有在途轮就不收新消息，前端据此禁发送按钮 + 出「运行中」提示。
+      // CLI 侧排队已移除（2026-07-30）：有在途轮就不收新消息，前端据此禁发送按钮 + 出「运行中」提示。
       // 判据刻意只认在途轮而非 isBusy()——后台任务挂着时仍可发送，否则长任务会让人永远发不出字。
       turnRunning: a.pendingTurns > 0,
       // 切 tab 面板同步：携带各实例当前档，前端 setInstances 据此静默刷新顶部 permMode/effort/model select。
@@ -1493,6 +1504,8 @@ function instancesPayload() {
   // 空闲回收，挂在实例上的话横幅会随实例一起消失。恒带（可能是空数组）——前端对「缺字段」的
   // 约定是不动横幅（兼容 E2E mock 的各处内联载荷），只有真 server 的空数组才表示「没有」。
   payload.autoContinue = autoContinue.snapshot();
+  // 排队消息的卡片数据，同样按 sessionId 归键：未发送的条目可能比实例活得久。恒带，前端把缺字段当成后端不支持。
+  payload.queuedMessages = messageQueue.snapshot();
   const composeTarget = composeCwdNow();
   if (composeTarget) payload.composeCwd = composeTarget; // 只在和 viewingCwd 不同时才有（见 composeCwd）
   // 项目清单（按官方桌面端的侧栏分组）：连接根现算；子项目 = 扫盘结果 ∪ 活实例所在的子项目——新会话的
@@ -2286,7 +2299,9 @@ function openInstance({ cwd, resumeId = null, mode, effort, effortSource, author
     onEvent: envelope => {
       metrics.inc('events'); // 事件 seq 速率（累计事件数，速率由 /metrics 消费者按两次快照时间差算）
       const drivingCwd = instance.cwd; // 见 onSessionId 里的说明：闭包 cwd 会在 EnterWorktree 后过期
+      if (envelope.type === 'system' && envelope.payload?.kind === 'interrupted') messageQueue.hold(instance.sessionId, 'interrupted');
       if (envelope.type === 'init') {
+        messageQueue.onTurnStarted(instance);
         if (!instance.externalDirty) delete instance.externalObserved;
         // slash 命令按本实例 cwd 归键（project/local skill 随区变）；空列表不写，避免冲掉更好缓存。
         // init 只带名字（#456）：成员以它为准，说明沿用缓存里 supportedCommands() 拿到的那份。转发前把信封里的
@@ -2465,7 +2480,12 @@ function openInstance({ cwd, resumeId = null, mode, effort, effortSource, author
     onStateSettled: () => broadcastInstances(),
     // 额度墙 → 自动续跑调度。sessionId / cwd 在回调那一刻现取：会话 id 可能晚于构造才落定，
     // cwd 也可能中途被 EnterWorktree 换掉（transcript 随之搬家，到点复核要读新位置）。
-    onQuotaWall: wall => autoContinue.onWall({ sessionId: instance.sessionId, cwd: instance.cwd, instance, wall }),
+    onQuotaWall: (wall) => {
+      messageQueue.hold(instance.sessionId, 'quota_wall'); // 撞墙时排队消息转未发送，到点代发的「继续」不带上它
+      autoContinue.onWall({ sessionId: instance.sessionId, cwd: instance.cwd, instance, wall });
+    },
+    onTurnEnded: facts => messageQueue.onTurnEnded(instance, facts),
+    onCliIdle: () => messageQueue.onCliIdle(instance),
     // 会话中途换 cwd（EnterWorktree / ExitWorktree，SESSION-03）。agent 从两条通道报上来——
     // 主链 tool_use_result（主通道）与 CwdChanged hook（冗余），channel 标出是哪条，这里裁决。
     //
@@ -2506,6 +2526,7 @@ function openInstance({ cwd, resumeId = null, mode, effort, effortSource, author
       // 新会话首次获得 id 时，写 entrypoint 元数据使 CLI /resume 可见（按本实例 cwd 落对应 project 目录）。
       if (!sessions.getSession(sid)) writeSessionEntrypoint(sid, drivingCwd);
       composeInstances.noteSession(id, sid); // 新会话页开出的实例没了之后，这一页的消息据此续接（#328 review P2）
+      messageQueue.onSessionChanged(instance, sid);
       // effort/permissionMode 一并持久化：init 事件到达时 agent 已完成漂移检测（permissionMode 为对账后真值），
       // effort 为构造时注入值。web 端续接恢复依赖这两字段。auto 存 'auto' 字面量——存成 null 会被
       // resolveResumeEffort 当「没指定」往下兜底，重启后悄悄换成 settings 里存的档。
@@ -2526,6 +2547,7 @@ function openInstance({ cwd, resumeId = null, mode, effort, effortSource, author
     onExit: () => {
       if (instance.sessionId) {
         interactionLog.addSessionLog(instance.sessionId, 'sys_info', `[SYS] 实例已退出 (onExit): instanceId=${id}, resumeFailed=${instance.resumeFailed}`);
+        messageQueue.hold(instance.sessionId, 'instance_exit');
       }
       if (agents.get(id) === instance) {
         if (instance.resumeFailed) sessions.setCurrent(routeKey, null);
@@ -2632,20 +2654,13 @@ async function openResumeInstance(cwd, resumeId, extra = {}) {
   return instance;
 }
 
-// 接管提醒（2026-10-16）：手机开始写的时候，电脑上开着的终端（或桌面端）还挂着这个会话。那个进程内存里停在
-// 旧叶子，之后它再写任何东西（离开摘要、Remote Control 断开提示、本地命令）或退出，下次续接就接回它那一支、
-// 手机这段不进上下文（SESSION-04 的成因）。产品管不了那个进程，只能说一声；每个实例只说一次。
-// 注册表里本实例自己的 SDK 子进程报 sdk-ts，不算。
-const LIVE_HOLDER_NOTICE = {
-  cli: '电脑上的终端还开着这个会话。手机接着聊没问题，但那个终端之后再写任何东西或退出，下次续接会接回终端那一轮。不用终端了就先在电脑上 /exit；回到电脑时用 claude -c 或 claude --resume 重新打开。',
-  'claude-desktop': '桌面端还开着这个会话。手机接着聊没问题，但桌面端之后再写任何东西或关掉它，下次续接会接回桌面端那一轮。不用了就先在桌面端关掉这个会话。',
-};
+// 接管提醒：判据与文案见 session-registry 的 liveHolderNotice。每个实例只说一次。
 function noteLiveTerminalOnTakeover(a) {
   if (a.liveHolderNoticed || !a.sessionId) return;
   a.liveHolderNoticed = true;
-  readSessionRegistry(a.sessionId, a.cwd)
-    .then(entry => {
-      const text = LIVE_HOLDER_NOTICE[entry?.entrypoint];
+  listTerminalSessionStates()
+    .then(states => {
+      const text = liveHolderNotice(states, a.sessionId);
       if (text && !a.disposed) a.emitNotice(text, 'warning');
     })
     .catch(() => { /* 注册表是加分信号，读不动就不提醒 */ });
@@ -2858,6 +2873,56 @@ function openScoutInstance(cwd) {
     // silent：viewingInstanceId 可仍等于已删 id（死指针），供 shouldClaimViewingAfterSwap 识别「用户未切走」
   }
 
+// 发送闸（判定与投递，见 src/server/send-gate.js）。此处只做装配。
+const sendGate = createSendGate({
+  recoverLocation: a => sessionRecovery.recover(a),
+  disposeForSwap: id => disposeInstance(id, { reselect: false }),
+  resume: (cwd, sessionId, extra) => dedupedResume(cwd, sessionId, extra),
+  effortOf,
+  effortSourceOf,
+  getViewingInstanceId: () => viewingInstanceId,
+  claimViewing: a => {
+    viewingInstanceId = a.instanceId;
+    viewingCwd = workspaceCwdOf(a.cwd);
+  },
+  reselectViewingAfter,
+  broadcastInstances,
+  // 否定证据入口：读不全返回 null，闸门据此不发。要传 classifyTail：这里要分清「开着」和「在跑」（闲着放行）。
+  listTerminalStates: () => listTerminalSessionStatesOrNull({ classifyTail: classifyTranscriptTail }),
+  mirrorEngine,
+  saveAttachments,
+  commitProcessed: (clientMessageId, a) => {
+    messageDedupState = commitProcessed(clientMessageId, messageDedupState, { instanceId: a.instanceId });
+  },
+  onManualSend: sessionId => autoContinue.onManualSend(sessionId),
+  noteLiveTerminalOnTakeover,
+  takeWritesLost: sessionId => instanceManager.takeWritesLost(sessionId),
+  interactionLog,
+  diagLog,
+});
+
+// 排队消息转未发送：无条件推（同审批），用户自己点的停止、关闭除外（notificationForQueuedHeld 返回 null）。
+// 节流同「后台仍在运行」：没有「被处理」回执，只受最小间隔约束，挡住反复排队反复失败时的连推。
+function notifyQueuedHeld({ sessionId, instanceId, cwd, reason }) {
+  if (!heldNeedsAttention(reason)) return;
+  const r = throttleNotify(sessionId, 'queued', Date.now(), notifyThrottleState, notifyThrottleMs);
+  notifyThrottleState = r.next;
+  if (r.throttled) return;
+  const build = sessionTitle => notificationForQueuedHeld({ reason, instanceId, sessionId, cwd, sessionTitle });
+  void sessionTitleForNotify(cwd, sessionId)
+    .then(sessionTitle => emitNotify(build(sessionTitle), 'queued_held'))
+    .catch(() => emitNotify(build(sessions.getSession(sessionId)?.title), 'queued_held'));
+}
+
+// 消息排队（状态与时机见 src/server/message-queue.js）。此处只做装配。
+const messageQueue = createMessageQueue({
+  sendGate,
+  getLiveInstance: sessionId => instanceForSession(sessionId) || null,
+  onChange: () => broadcastInstances(),
+  onHeld: entry => notifyQueuedHeld(entry),
+  log: (sessionId, line) => interactionLog.addSessionLog(sessionId, 'sys_info', line),
+});
+
 // ---- 契约路由（客户端→服务端）----
 const on = createSocketEventRegistrar();
 
@@ -2952,7 +3017,9 @@ registerSocketConnection(io, socket => {
       const stored = processedInstanceId(clientMessageId, messageDedupState);
       const live = stored ? agents.get(stored) : null;
       const instanceId = live && !live.terminating && !live.disposed ? stored : null;
-      if (typeof rawAck === 'function') rawAck({ ok: true, deduped: true, ...(instanceId ? { instanceId } : {}) }); return;
+      // 还排着的话一并告诉它：同样是首发 ack 丢了的客户端，靠 queued 才知道这条没进消息流是在排队。
+      const queued = messageQueue.hasMessage(clientMessageId) ? { queued: true } : {};
+      if (typeof rawAck === 'function') rawAck({ ok: true, deduped: true, ...(instanceId ? { instanceId } : {}), ...queued }); return;
     }
     // 并发去重：另一个请求（多半断线重连重发撞上原请求仍处理中）正处理同一条、尚未落定成败——
     // 不重复调用 a.send()，负 ack 可重试，client 既有重试机制稍后会再次命中（那时原请求已
@@ -3137,149 +3204,33 @@ registerSocketConnection(io, socket => {
         }
         // 用户已切走：实例仍留在 agents Map，不写 viewing、不 broadcast 抢焦点
       }
-      if (a.sessionId) {
-        const location = await sessionRecovery.recover(a);
-        // 只有 stale（读盘期间实例变了）值得重发；多份记录 / 越界 / 不存在重发必再失败，客户端须停止重试
-        if (location.status !== 'found') return ack({ ok: false, error: locationError(location), permanent: location.status !== 'stale' });
-      }
-      // 陈旧上下文守卫（2026-07-12 单驾驶员，修「接管后的语义分叉」）：实例的 SDK 子进程上下文是进程内存态、
-      // 只在启动(resume)那一刻读过磁盘；外部驱动方（终端 CLI）此后写的轮次，web 靠追平【显示】了、但子进程
-      // 【内存里没有】——直接发送=模型看不到那些轮次、还从旧位置分叉出第二条 parentUuid 链。externalDirty 由
-      // catchUpTick 观察到外部 text 写入时标记（其 localBusy 吸收逻辑已排除己方写入），此处先置换实例
-      // （dispose+resume 冷读最新磁盘，同 effort 切档模式）再发送。
-      // 已知边界：catchUpTick 只盯当前查看会话——后台 tab 被外部写过、切入后首个 tick(≤2.5s)前极速发送不经
-      // 此守卫（切入流程本身 1-2s，实际难触发）；接受，不为此每次发送读盘比对。
-      if (a.externalDirty && a.sessionId) {
-        // SRV-003：忙碌中禁止置换（会 kill 在途 canUseTool / turn）；可重试 ack，客户端保留 pending。
-        // 文案区分「吸收终端写入」与具体忙因（turn / 审批 / 后台任务），避免 UI 已「完成」仍见笼统「会话正在处理」。
-        if (a.isBusy()) {
-          const nack = externalDirtyBusyNack({
-            pendingTurns: a.pendingTurns,
-            bgTaskCount: a.bgTasks?.size ?? 0,
-            pendingPermissionCount: a.pendingPermissions?.size ?? 0,
-            pendingQuestionCount: a.pendingQuestions?.size ?? 0,
-            pendingElicitationCount: a.pendingElicitations?.size ?? 0,
-          });
-          interactionLog.addSessionLog(
-            a.sessionId,
-            'sys_info',
-            `[SYS] externalDirty 置换被拒（${nack.reason}）：${nack.detail}`,
-          );
-          ack({ ok: false, error: nack.error, busy: nack.busy === true, retryable: nack.retryable, reason: nack.reason });
+      const gate = await sendGate.prepare(a, {
+        ackDivergence: payload?.ackDivergence,
+        onResuming: ({ sessionId, instanceId }) => socket.emit('agent:event', {
+          seq: 0, epoch: 'server', sessionId, instanceId, ts: Date.now(),
+          type: 'system', payload: { message: '正在续接会话（吸收终端写入）…', kind: 'resuming' }
+        }),
+      });
+      if (!gate.ok) {
+        // queue:true 的含义是「如果还在跑就暂存」：回合恰好结束时闸门放行，按普通发送走，ack 不带 queued。
+        // 取回靠 clientMessageId 认条目，没有它就是一条取不回的消息，按普通发送拒收。
+        if (gate.code === 'turn_running' && payload?.queue === true && clientMessageId && typeof clientMessageId === 'string') {
+          const accepted = messageQueue.accept({ instance: gate.instance, clientMessageId, text: cleanText, model, attachments });
+          if (!accepted.ok) {
+            ack(accepted.ack);
+            return;
+          }
+          // 收下就算处理过：同 ID 重发不再存一份。释放时 deliver 那次 commit 是幂等空操作。
+          messageDedupState = commitProcessed(clientMessageId, messageDedupState, { instanceId: gate.instance.instanceId });
+          ack({ ok: true, queued: true, instanceId: gate.instance.instanceId, sessionId: gate.instance.sessionId });
           return;
         }
-        const cwd = transcriptCwdOf(a), sid = a.sessionId;
-        const mode = a.externalObserved?.permissionMode ?? a.permissionMode;
-        const eff = effortOf(a.instanceId), effSource = effortSourceOf(a.instanceId);
-        const disposedId = a.instanceId;
-        interactionLog.addSessionLog(sid, 'sys_info', '[SYS] 会话曾被外部（终端）驱动，发送前置换实例吸收外部轮次（防陈旧上下文分叉）');
-        // 体感：置换会冷启动 resume，前端先收到 system 条再等 init，避免「点了没反应」
-        socket.emit('agent:event', {
-          seq: 0, epoch: 'server', sessionId: sid, instanceId: disposedId, ts: Date.now(),
-          type: 'system', payload: { message: '正在续接会话（吸收终端写入）…', kind: 'resuming' }
-        });
-        // SS-NEW-001 / SRV-NEW-002：silent dispose——不 reselect 到 remaining[0]、不 clearMirror、不中间 broadcast；
-        // viewing 保持死指针，await 后按 shouldClaimViewingAfterSwap 决定是否原子接管（用户切走则不抢）。
-        disposeInstance(disposedId, { reselect: false });
-        // SRV-003：走 dedupedResume 而非裸 openInstance，并发 swap 收敛到同一 resume Promise。
-        // R1（2026-08-06）：与 setEffort 同款收口——silent dispose 后 viewing 是死指针，await 抛错
-        // 会被 socket.js 兜底 catch 接走，下面的 claim/reselect/broadcast 全不执行、死指针永久留存。
-        try {
-          a = await dedupedResume(cwd, sid, { mode, effort: eff, effortSource: effSource, authorizedRoot: a.authorizedRoot });
-        } catch (err) {
-          if (viewingInstanceId === disposedId) reselectViewingAfter(cwd);
-          broadcastInstances();
-          throw err;
-        }
-        if (shouldClaimViewingAfterSwap({ disposedId, viewingNow: viewingInstanceId })) {
-          viewingInstanceId = a.instanceId;
-          viewingCwd = workspaceCwdOf(a.cwd);
-        } else if (viewingInstanceId === disposedId) {
-          // 安全网：理论上 silent 后 viewing 应仍是 disposedId 或用户已改；若仍死指针却未 claim，落 reselect
-          reselectViewingAfter(cwd);
-        }
-        broadcastInstances();
-      }
-      // 续接分叉守卫（SESSION-04，2026-10-16）：这个实例 resume 时算出 CLI 会接上的链不含最新那段对话
-      //（开着的旧终端在旧叶子下写过行、又比手机侧晚重贴 last-prompt）。静默发出去，模型就从那一支接上、忘了
-      // 最新那段，回显却照样把它画出来。先拒收，由用户在面板上选「从最新那条分叉」或「仍然发送」。
-      // 不 commit 去重 ID：同一 clientMessageId 带上确认重发要能成功。
-      if (!(await awaitResumeDivergence(a))) {
-        interactionLog.addSessionLog(a.logKey(), 'sys_info', '[SYS] 续接分叉：判定超时未落定，按读不动放行');
-      }
-      const divergenceGate = gateResumeDivergence(a.resumeDivergence, payload?.ackDivergence);
-      if (divergenceGate.action === 'reject') {
-        interactionLog.addSessionLog(a.logKey(), 'sys_info', '[SYS] 续接分叉：发送前拒收，等用户选择分叉或仍然发送');
-        ack(divergenceGate.ack);
+        ack(gate.ack);
         return;
       }
-      if (divergenceGate.clear) a.resumeDivergence = null;
-      // 在途轮拒收（排队已移除 2026-07-30）：判据只认在途轮，不用 isBusy()——后台任务挂着仍可发送。
-      // 放在 send() 之前而非依赖其返回值，是为了让拒绝理由精确：send() 返回 false 还covers disposed
-      // 与窄竞态，那些是可重试的，而"任务运行中"要的是【不】自动重试（否则等于把排队搬到客户端）。
-      // 不 commit 去重 ID、不记 userMessageIn：同一 clientMessageId 稍后重发必须还能成功。
-      if (a.pendingTurns > 0) {
-        ack({ ok: false, error: '当前任务运行中，请等待完成后再发送', busy: true, retryable: false });
-        return;
-      }
-      // FRESH 首轮 sessionId 可能仍 null：走 agent.logKey()（provisionalKey）与 agent 内 userMessageOut/agentSend 对齐
-      interactionLog.userMessageIn(a.logKey(), cleanText, model || a.activeModel || a.reportedModel || a.defaultModel, a.effort || 'model-default', a.permissionMode || 'default'); // 交互日志：client → server；model/effort/perm 走 chip 字段
-      let sent;
-      try {
-        if (hasAttachments) {
-          // 落盘 <cwd>/.ccm-uploads/ → 绝对路径注入 prompt → 送 SDK（claude 用 Read 读，白名单内免审批）；
-          // 气泡走 displayText（原文，不含路径）+ 去完整 data 的元数据（含小 thumb，进缓冲供回放）
-          // SRV-004：saveAttachments 抛错必须结构化 ack（permanent 磁盘类），避免离线队列永久重试。
-          const saved = await saveAttachments(a.cwd, attachments);
-          sent = await a.send(buildPromptText(cleanText, saved), model, {
-            displayText: cleanText,
-            attachments: toEventMeta(saved),
-            clientMessageId, // FE-002：离线乐观气泡对账
-          });
-        } else {
-          // F1：send 改 async（setModel 需 await）；clientMessageId 供前端对账
-          sent = await a.send(cleanText, model, { clientMessageId });
-        }
-      } catch (err) {
-        // SRV-004：附件落盘失败 / 其它同步抛错 → 负 ACK；附件失败多半 permanent（权限/symlink/满盘）
-        const msg = err?.message || String(err);
-        const permanent = hasAttachments; // 附件校验已过、落盘仍失败 → 重试通常无意义
-        sysTo(socket, hasAttachments ? `附件保存失败：${msg}` : `发送失败：${msg}`, true);
-        ack({ ok: false, error: msg, permanent, retryable: !permanent });
-        return;
-      }
-      // BE-002：send 返回 false = 实例已弃用，或上面那道在途轮闸到 send 之间的窄竞态（setModel await
-      // 让出点里另一条抢先开了轮）——都是可重试的临时失败，消息【未】入队。
-      // 必须回传 ok:false + retryable 让客户端保留 pending、稍后重连重试，且【不能】commit 去重 ID——
-      // 否则下次重发命中去重被假成功丢弃。旧代码无条件 ack{ok:true} 且忽略 send 返回值是「假成功丢消息」根因。
-      if (!sent) {
-        ack({ ok: false, error: '发送失败，请重试', retryable: true });
-        return;
-      }
-      // 只在消息真正成功入队后才登记去重 ID（此后同 ID 重发才判 duplicate、幂等）。
-      // 【必须排在下面所有副作用之前】send 已 resolve = 消息确实进了 SDK 队列，从这一刻起它就是
-      // 「已处理」。排在 diagLog / takeOver 之后的话，那两步任一抛异常都会走 finally 释放 in-flight
-      // 而去重 ID 未登记 → 客户端收负 ack 重发 → isProcessed 与 isInFlight 双双为假 → handler 整条
-      // 重跑并二次 a.send()，同一条 prompt 投给 Claude 两次。加 try/finally 之前那条陈旧的 in-flight
-      // 占用反而会挡住重试（卡到重启，但至多一次），即修 F1 时把「卡死」换成了「可能重复投递」。
-      // 顺序不变量由 tests/unit/message-dedup.test.mjs 的源码级断言钉住（2026-08-04 code review）。
-      messageDedupState = commitProcessed(clientMessageId, messageDedupState, { instanceId: a.instanceId });
-      // 用户自己接着发了：这个会话的「到点自动继续」作废（人已经接手，到点再代发就是插队的第二条）
-      autoContinue.onManualSend(a.sessionId);
-      noteLiveTerminalOnTakeover(a);
-      // 上一个 CLI 退出时报的磁盘写丢，放到这里才说：视图已绑定，且正是用户要接着用这段上下文的时候。
-      // 不能在创建实例时发：notice 进环形缓冲后 replayed > 0，无 DOM 缓存的入场走 'reload'，缓冲被整批丢掉。
-      const writesLost = instanceManager.takeWritesLost(a.sessionId);
-      if (writesLost) a.emitNotice(writesLost, 'warning');
-      diagLog.record(a.logKey(), 'message', 'enqueued', { ms: Date.now() - t0, hasAttachments }); // Part C
-      if (viewingInstanceId === a.instanceId && mirrorEngine.isReadonly()) {
-        // 前端显式接管后第一条消息已成功入 Web SDK 队列：服务端此刻也切换驾驶方，避免 statusline 继续
-        // 被旧 mirrorReadonly 锁在 CLI 来源。失败入队不清锁，仍保持终端权威。
-        mirrorEngine.takeOver(a.sessionId);
-      }
-      // 入队即在跑：立即广播 turnRunning=true，多端禁发送按钮无延迟（本端已乐观置位，这条管其它端）。
-      broadcastInstances();
-      ack({ ok: true, instanceId: a.instanceId });
+      const out = await sendGate.deliver(gate.instance, { text: cleanText, model, attachments, clientMessageId, startedAt: t0 });
+      if (out.notice) sysTo(socket, out.notice, true);
+      ack(out.ack);
     } finally {
       // 异常冒出本 handler 时（socket.js on() 包装器只负责 rawAck 负 ack），这里兜底释放 in-flight
       // 占用——否则同一 clientMessageId 的重发会被上方 isInFlight 永久拒为「正在处理中」，这条消息
@@ -3668,7 +3619,29 @@ registerSocketConnection(io, socket => {
     ack(a ? a.resolveElicitation(requestId, action, content) : { ok: false, error: '会话已经关闭' });
   });
 
-  on(socket, 'user:interrupt', payload => routeInstance(payload?.instanceId)?.interrupt()); // 台阶3：按 instanceId 路由
+  on(socket, 'user:interrupt', (payload) => {
+    const a = routeInstance(payload?.instanceId); // 台阶3：按 instanceId 路由
+    if (!a) return undefined;
+    // 必须在 interrupt 之前同步转未发送：它要等控制请求回包，这期间回合可能恰好正常结束，等事件到了就晚了（MSG-03）。
+    messageQueue.hold(a.sessionId, 'stopped');
+    return a.interrupt();
+  });
+  // 取回排队消息：全文和附件回到发起这次取回的设备。统一注册器只拦 deviceApproved===false，这个 ack 带消息全文，
+  // 未定态的连接也不能给（理由同 FOLDER-02）。
+  on(socket, 'user:takeQueued', (payload, ack) => {
+    if (typeof ack !== 'function') return;
+    if (socket.deviceApproved !== true) {
+      ack({ ok: false, error: 'device_not_approved' });
+      return;
+    }
+    const sessionId = payload?.sessionId;
+    const clientMessageId = payload?.clientMessageId;
+    if (!isSafeSessionId(sessionId) || typeof clientMessageId !== 'string' || !clientMessageId) {
+      ack({ ok: false, error: 'invalid_payload' });
+      return;
+    }
+    ack(messageQueue.take(sessionId, clientMessageId));
+  });
   // 额度墙自动继续横幅的三个按钮：取消 / 到点自动继续 / 立即继续。相位合不合法由 auto-continue.js 的
   // act() 判，这里只校验形状——sessionId 过 SS-003 字符集守卫，action 只认三个字面量。
   on(socket, 'user:autoContinue', (payload, ack) => {
@@ -4325,7 +4298,10 @@ registerSocketConnection(io, socket => {
     const closedSessionId = agents.get(id).sessionId;
     disposeInstance(id); // 内含 viewingInstanceId 回落 + broadcastInstances
     // 用户亲手关掉的会话，到点不该在后台自己跑起来（CLI 退出进程同样作废等待）
-    if (closedSessionId) autoContinue.onSessionGone(closedSessionId, 'closed');
+    if (closedSessionId) {
+      autoContinue.onSessionGone(closedSessionId, 'closed');
+      messageQueue.hold(closedSessionId, 'closed');
+    }
     lastStatusLine = null;
     scheduleStatusRefresh();
     if (typeof ack === 'function') ack({ ok: true, viewingInstanceId });
@@ -4547,6 +4523,7 @@ registerSocketConnection(io, socket => {
     invalidateListCache(cwd);
     projectIndex.refresh(); // 子文件夹的最后一个会话被删了，这个项目就该从抽屉里消失
     autoContinue.onSessionGone(sessionId); // 会话都没了，到点不该再 resume 一个空壳去发
+    messageQueue.discard(sessionId);
     audit.recordAudit({ actor: actorFromSocket(socket), action: 'session_delete_l2', target: sessionId, outcome: 'success', meta: { cwd } });
     // 会话在 worktree 里时（托管的，或范围里的平级 worktree）一并报告那棵树的状态：transcript
     // 删掉了，**worktree 还在磁盘上**，不说一声用户就不知道它在哪、里面还剩什么。
@@ -4641,6 +4618,17 @@ registerSocketConnection(io, socket => {
     resolveTranscriptLocation: transcriptLocation,
     sessionFileExists, // 历史工具卡「展开全文」：会话归属同 image:get
     readTranscriptToolResult,
+    readSessionOutputs,
+  });
+  registerContextSocketHandlers({ socket, on, routeInstance });
+  registerEnvironmentSocketHandlers({
+    socket,
+    on,
+    store: savedEnvironments,
+    // 不走 routeCwd：它会把范围外的 cwd 记成越界，而列表里的环境文件夹断开是正常情况
+    isFolderAvailable: cwd => routableAuth(cwd) !== null,
+    audit,
+    actorFromSocket,
   });
   registerFolderSocketHandlers({
     socket,
@@ -5187,7 +5175,8 @@ registerSocketConnection(io, socket => {
     // DEVICE-03：actor.deviceId 与设备类动作的 target 是全量 deviceToken，也就是准入凭据——只给 shortId，
     // 理由同 trusted_devices：一台日后被吊销的设备手里不能还攥着别台的。在出口截而不是写入时截：
     // 磁盘上已有的历史记录同样要截。
-    const records = audit.listRecent({ limit }).map(r => ({
+    // 折叠连续重复：面板只看最新 20 行，周期性刷屏不能把设备、鉴权记录挤出这一屏（audit.js 的 collapseRuns）。
+    const records = audit.listRecent({ limit, collapse: true }).map(r => ({
       ...r,
       actor: { ...r.actor, deviceId: r.actor?.deviceId ? shortDeviceId(r.actor.deviceId) : null },
       target: String(r.action).startsWith('device_') && r.target ? shortDeviceId(r.target) : r.target,
@@ -5730,6 +5719,7 @@ function shutdown(sig) {
   audit.flushSaveSync();
   readState.flushSaveSync(); // 同上：防抖窗内的已读位点不落盘，换设备就会看到一屏假未读
   folderOrder.flushSaveSync(); // 同上：文件夹顺序
+  savedEnvironments.flushSaveSync(); // 同上：保存的环境
   io.close(() => process.exit(0)); // 主动关所有 socket 连接再关底层 http server；否则 WS 长连接把 close 回调拖到 3s 兜底才退（实测断连窗口 ~3.5s → 近乎即时）
   setTimeout(() => process.exit(0), 3000).unref(); // 兜底：io.close 万一挂起仍强退
 }

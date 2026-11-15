@@ -46,6 +46,7 @@ import {
   resolveDeepLinkTarget,
   armedTakeoverStep,
   presentTurnResult,
+  mergeTakenIntoComposer,
   interruptLabel,
   isSoftKeyboardPrimaryDevice,
   userBubbleFold,
@@ -146,6 +147,8 @@ import { readThemePref, writeThemePref, applyThemeToDocument } from './theme.js'
 // 直接 import），barrel 是给这份巨石的历史兼容层，不为新符号扩张它。
 import { askQuestionResultView } from './logic/questions.js';
 import { createAppContext } from './app/context.js';
+import { createHeaderMenu } from './app/header-menu.js';
+import { createContextPanel } from './app/context-panel.js';
 import { createClientLogger } from './app/client-log.js';
 import { createPerfReporter } from './app/perf-report.js';
 import { createPerfTrace } from './app/perf-trace.js';
@@ -155,6 +158,7 @@ import { createTranscriptImages } from './app/transcript-images.js';
 import { createRttMonitor } from './app/connection-sync.js';
 import { createConnectionBannerController } from './app/connection-banner.js';
 import { createAutoContinueBannerController, tagAutoContinueBubble } from './app/auto-continue-banner.js';
+import { createQueuedMessageController } from './app/queued-message.js';
 import { createMessageRenderer } from './app/message-renderer.js';
 import { createMessageTimeline } from './app/message-timeline.js';
 import { createHistoryLoadGate } from './app/history-load-gate.js';
@@ -179,11 +183,13 @@ import { createOutboxDeadLetters } from './app/outbox-dead-letters.js';
 import { createSessionWorkspaceState } from './app/session-workspaces.js';
 import { createProjectsState } from './app/projects-state.js';
 import { createFolderPicker } from './app/folder-picker.js';
+import { createSavedEnvironments } from './app/saved-environments.js';
 import { createInteractionQueueState, createApprovalController } from './app/approval-questions.js';
 import { createSheetController } from './app/sheets.js';
 import { createDrawerController } from './app/drawer.js';
 import { createSessionDeleteController } from './app/session-delete.js';
 import { createSessionRowMenu } from './app/session-row-menu.js';
+import { createSessionOutputs } from './app/session-outputs.js';
 import { createElicitationSheet } from './app/elicitation-sheet.js';
 import { createForegroundTasks } from './app/foreground-tasks.js';
 import { createSessionRenameController } from './app/session-rename.js';
@@ -299,8 +305,9 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     getCurrentCwd: () => currentCwd, getLiveLine: () => liveLine,
     getViewingInstanceId: () => viewingInstanceId,
     onStatusLine: p => desktopRail?.setStatusLine(p),
+    onOpenContext: () => contextPanel.open(),
   });
-  const { cliStatusBarEl, hideStatuslineWrap, renderStatusLine } = statuslineView;
+  const { cliStatusBarEl, hideStatuslineWrap, renderStatusLine, getStatusPayload } = statuslineView;
   const permModeSelect = $('permModeSelect');  // 权限档切换器：选项/磁贴由 rebuildPermissionModeUi 按 SDK PermissionMode 填充
   const effortSelect = $('effortSelect');      // 思考强度档切换器（档位按当前模型 supportedEffortLevels 动态渲染）
   const effortRow = $('effortRow');            // effort 整行容器：当前模型不支持 effort（如 haiku）时隐藏
@@ -378,6 +385,7 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
   // 工作区面板外壳（文件 / 改动两 tab 同壳）
   const workspaceModal = $('workspaceModal'), workspaceClose = $('workspaceClose'),
         workspaceTabFiles = $('workspaceTabFiles'), workspaceTabChanges = $('workspaceTabChanges'),
+        workspaceTabOutputs = $('workspaceTabOutputs'), outputsBody = $('outputsBody'),
         workspaceWorktreeGone = $('workspaceWorktreeGone');
   // 项目文件只读浏览——文件 tab
   const fileBrowseTools = $('fileBrowseTools'), fileBrowseBack = $('fileBrowseBack'),
@@ -695,6 +703,11 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
       autoContinueBanner: $('autoContinueBanner'),
       autoContinueText: $('autoContinueText'),
       autoContinueAction: $('autoContinueAction'),
+      queuedCard: $('queuedCard'),
+      queuedCardIcon: $('queuedCardIcon'),
+      queuedCardStatus: $('queuedCardStatus'),
+      queuedCardPreview: $('queuedCardPreview'),
+      queuedCardAction: $('queuedCardAction'),
       consoleModal,
       consoleLogArea,
       btnAttach,
@@ -709,6 +722,8 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
       workspaceClose,
       workspaceTabFiles,
       workspaceTabChanges,
+      workspaceTabOutputs,
+      outputsBody,
       workspaceWorktreeGone,
       fileBrowseTools,
       fileBrowseBack,
@@ -1299,7 +1314,7 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     });
   }
 
-  // 撞上在途轮（排队已移除）：不再 requeue 空转，落「未发送」终态 + 一个手动「重发」按钮。
+  // 撞上在途轮（CLI 侧排队已移除）：不再 requeue 空转，落「未发送」终态 + 一个手动「重发」按钮。
   // 同一 clientMessageId 可直接复用——服务端在 busy 拒绝路径上没有 commit 去重 ID。
   // 挑落点：判据与理由全在 logic/outbox-send.js 的 outboxNoticePlacement 注释里。
   // 关键一条——querySelector 能从【已脱离 DOM】的缓存子树里找到 indicator，所以「找得到」
@@ -1758,6 +1773,36 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     onToggle: () => scrollBottom(), // 同连接横幅：占一行会改 #messages 高度，非 force 调用不贴底会自动 no-op
   });
 
+  // ---- 排队消息：卡片、提交、取回（app/queued-message.js）。依赖都走箭头函数：下面用到的输入框和附件控制器声明在后面。
+  const queuedMessage = createQueuedMessageController(appContext, {
+    socket,
+    storage: (() => { try { return localStorage; } catch { return null; } })(),
+    ackTimeoutMs: SEND_ACK_TRANSPORT_MS,
+    isResetting: () => localReset.isResetting(),
+    isSameSurface: ({ instanceId, sessionId }) => viewingInstanceId === instanceId && sendSessionId() === sessionId,
+    isViewingSession: sessionId => sendSessionId() === sessionId,
+    restoreToComposer: ({ text, attachments: taken }) => {
+      setComposerText(mergeTakenIntoComposer({ current: inputEl.value, taken: text }));
+      if (Array.isArray(taken) && taken.length) attachments.setItems([...attachments.items(), ...taken]);
+    },
+    clearComposerIfEquals: (text) => { if (inputEl.value.trim() === text) setComposerText(''); },
+    notify: (message, cls) => addBar(message, cls),
+    onLost: (copy, message) => {
+      outboxDeadLetters.park(copy, message);
+      deliverOutboxDeadLetters();
+    },
+    onSentDirectly: ({ instanceId, sessionId }) => {
+      if (viewingInstanceId !== instanceId || sendSessionId() !== sessionId) return;
+      _turnRunning = true; // 回合恰好结束，这条按普通发送走了
+      updateSendButtonState();
+    },
+    onDivergence: (divergence, { sessionId, instanceId }) => {
+      resumeDivergencePrompt.prompt({ divergence, sessionId, cwd: drivingCwdOf(instanceId) });
+    },
+    onChange: () => updateSendButtonState(),
+    onToggle: () => scrollBottom(), // 同横幅：占一行会改 #messages 高度
+  });
+
   socket.on('connect', () => {
     authGate?.classList.add('hidden');           // 鉴权通过：收起令牌输入页
     if (authToken) authToken.value = '';         // 成功后不把令牌留在本地表单状态里
@@ -1795,6 +1840,7 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     processOfflineQueue();
   });
   socket.on('disconnect', (reason) => {
+    updateSendButtonState(); // 断线不能排队：主位回到停止，不留一颗点了没用的排队钮
     connBanner.markDisconnected();
     updateAttentionSignal();
     setStatus(t('连接断开，自动重连中…'));
@@ -2427,7 +2473,7 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
   }
 
   // 停止时丢弃「尚未送达 SDK」的消息（send 完成到输入泵取走之间的窄窗）：气泡落灰色终态而非删除，
-  // 与 buffer 回放、多设备视图一致。排队已移除，故这里只剩 queue_dropped 一个来源。
+  // 与 buffer 回放、多设备视图一致。CLI 侧排队已移除，故这里只剩 queue_dropped 一个来源。
   // 按 data-client-message-id 定位——顶层气泡创建时就带这个属性（离线占位与在线渲染都打）。
   function markMessageDropped(ids, label) {
     for (const id of ids) {
@@ -3031,11 +3077,11 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
       const ui = presentTurnResult(p);
       logClientEvent('recv', `[WEB_RECV] ${ui.statusBar.text}`); // send↔recv 对账：turn 结果在客户端到达
       if (ui.failToolsMessage) failPendingToolCards(ui.failToolsMessage);
-      alertCue(ui.haptic); // success / warning / error：音+震（各自开关门控）
+      if (ui.haptic) alertCue(ui.haptic); // success / warning / error：音+震（各自开关门控）
       addBar(ui.statusBar.text, ui.statusBar.cls);
       announceTurn(ui.statusBar.text); // 读屏的回合结束端点（#379）：与状态条同一句
       if (ui.errorBar) addBar(ui.errorBar.text, ui.errorBar.cls);
-      notify(ui.notify.title, ui.notify.body, { force: alerts.preferences().foregroundComplete });
+      if (ui.notify) notify(ui.notify.title, ui.notify.body, { force: alerts.preferences().foregroundComplete });
       // P0：回合末锚定——有文件汇总卡则滚到卡（手机扫结果）；否则落底
       if (resolveTurnEndScroll({ hasFileChangesCard: Boolean(fileChangesCard) }) === 'file-changes' && fileChangesCard?.isConnected) {
         try { fileChangesCard.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch { scrollBottom(true); }
@@ -3551,6 +3597,18 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     }
   }
 
+  function clearComposerAfterSend() {
+    inputEl.value = '';
+    // 已发出：清掉该表面缓存的草稿，避免切走切回把已发送内容当草稿恢复。
+    // 新会话首发时还没有 sessionId，槽是 `new:<cwd>`——不按同一份判据删就会残留一条
+    // 「已经发出去的话」，下次从别处回到这个工作区的新会话页时被当草稿恢复。
+    dropDraftForCurrentSurface();
+    attachments.clear();
+    hints.classList.add('hidden');
+    autosize();
+    scrollBottom(true);
+  }
+
   // ackDivergence：续接分叉面板上选了「仍然发送」时带上（确认的是哪一段，见 app/resume-divergence.js）
   function send({ ackDivergence } = {}) {
     ensureAlertAudio(); // 发送=用户手势：解锁 WebAudio，本轮完成后提示音才能响
@@ -3567,9 +3625,10 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     if (socket.connected && _sendInFlightSessionIds.has(displayedSessionId)) {
       return;
     }
-    // 在途轮拒收（排队已移除）：正常路径下按钮已是停止钮点不到这里，这道闸兜住键盘回车/竞态。
-    if (_turnRunning) {
-      addBar(t('当前任务运行中，完成后可发送'), 'text-info');
+    // 在途轮：能排队就排队（主按钮和物理键盘回车都走到这里），不能排的话正常路径下按钮已是停止钮，这道闸兜住回车/竞态。
+    const queueIntent = _turnRunning && queuedMessage.available();
+    if (_turnRunning && !queueIntent) {
+      addBar(queuedMessage.blockedHint() ?? t('当前任务运行中，完成后可发送'), 'text-info');
       return;
     }
     if (approvals.hasPending() || elicitationSheet.hasPending()) {
@@ -3694,15 +3753,18 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
         ...composeArgs,
       });
 
-      inputEl.value = '';
-      // 已发出：清掉该表面缓存的草稿，避免切走切回把已发送内容当草稿恢复。
-      // 新会话首发时还没有 sessionId，槽是 `new:<cwd>`——不按同一份判据删就会残留一条
-      // 「已经发出去的话」，下次从别处回到这个工作区的新会话页时被当草稿恢复。
-      dropDraftForCurrentSurface();
-      attachments.clear();
-      hints.classList.add('hidden');
-      autosize();
-      scrollBottom(true);
+      clearComposerAfterSend();
+      return;
+    }
+
+    // 排队：话留在 server，卡片由 instances 快照画，这里不上气泡、不动 busy（这一轮还在跑）
+    if (queueIntent) {
+      haptic('tap');
+      queuedMessage.submit({
+        text, model, attachments: outgoingAttachments, clientMessageId,
+        instanceId: viewingInstanceId, sessionId: sendSessionId(), cwd: sendCwd(),
+      });
+      clearComposerAfterSend();
       return;
     }
 
@@ -3857,6 +3919,10 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     if (!viewingInstanceId) _pendingFirstSend = true;
     scrollBottom(true);
   }
+  $('btnStopInline')?.addEventListener('click', () => {
+    haptic('tap');
+    requestInterrupt();
+  });
   btnSend.onclick = () => {
     if (btnSend.dataset.mode === 'stop') {
       haptic('tap');
@@ -3975,13 +4041,13 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
   }
   const SEND_ICON_HTML = `<svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.6" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5 10l7-7m0 0l7 7m-7-7v18" /></svg>`;
   const STOP_ICON_HTML = `<span class="btn-send-stop-icon" aria-hidden="true"></span>`;
+  const QUEUE_ICON_HTML = `<svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="8.5" /><path stroke-linecap="round" stroke-linejoin="round" d="M12 7.5V12l3 2" /></svg>`;
   let _btnSendMode = null; // 仅 mode 变化时换图标，避免按键 thrash
 
   function updateSendButtonState() {
     if (!btnSend) return;
     const hasContent = inputEl.value.trim().length > 0 || attachments.items().length > 0;
     const mirrorArmed = Boolean(mirrorReadonlySid && armedTakeoverSid === mirrorReadonlySid);
-    // 排队已移除：在途轮期间主按钮恒为停止钮（有无草稿都一样），发送位不再承担「排队发送」。
     // turnRunning 与 busy 都要传：前者是发送闸的权威判据，后者只在空输入时兜底（见 resolveComposerPrimaryMode 注释）。
     // CLI 镜像：mirrorReadonly 优先 → mode resume/cancel-resume，发送位变成「续接 CLI 会话」。
     const state = resolveComposerPrimaryMode({
@@ -3994,7 +4060,14 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
       blockedBySendInFlight: socket.connected && _sendInFlightSessionIds.has(displayedSessionId),
       mirrorReadonly: Boolean(mirrorReadonlySid),
       mirrorArmed,
+      queueAvailable: queuedMessage.available(),
     });
+    const stopInline = $('btnStopInline');
+    if (stopInline) {
+      stopInline.classList.toggle('hidden', !state.inlineStop);
+      stopInline.title = t('停止');
+      stopInline.setAttribute('aria-label', t('停止'));
+    }
     const modeChanged = _btnSendMode !== state.mode;
     _btnSendMode = state.mode;
     btnSend.dataset.mode = state.mode;
@@ -4023,9 +4096,9 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
           : ' opacity-55 cursor-not-allowed');
       if (modeChanged) btnSend.innerHTML = STOP_ICON_HTML;
     } else if (state.enabled) {
-      // UI-002：激活态品牌 cta 底白箭头（与回形针同级 40px）
+      // UI-002：激活态品牌 cta 底白箭头（与回形针同级 40px）；排队同底色换时钟
       btnSend.className = 'flex items-center justify-center w-10 h-10 rounded-full bg-cta text-white hover:brightness-95 active:scale-95 shadow-sm transition-all duration-200 shrink-0';
-      if (modeChanged) btnSend.innerHTML = SEND_ICON_HTML;
+      if (modeChanged) btnSend.innerHTML = state.mode === 'queue' ? QUEUE_ICON_HTML : SEND_ICON_HTML;
     } else {
       btnSend.className = 'flex items-center justify-center w-10 h-10 rounded-full bg-transparent text-ink-faint opacity-60 cursor-not-allowed transition-all duration-200 shrink-0';
       if (modeChanged) btnSend.innerHTML = SEND_ICON_HTML;
@@ -4047,6 +4120,7 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
       turnRunning: _turnRunning,
       mirrorReadonly: false,
       idleText: t('给 Claude 发消息...'),
+      queueAvailable: queuedMessage.available(),
     });
   }
 
@@ -4110,6 +4184,15 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     updateSendButtonState();
   }
   // 程序写输入框：input 事件的监听器会调 autosize（内含发送钮刷新），调用方不用再补。
+  // 上下文面板的「压缩会话」：走 send() 的整套闸（断线入队、发送去重），所以借一下输入框，同步发完立刻还回草稿。
+  // 附件在面板那头已经挡住了，否则会跟着 /compact 一起发出去。
+  function compactSession() {
+    const draft = inputEl.value;
+    setComposerText('/compact');
+    send();
+    setComposerText(draft);
+  }
+
   function setComposerText(text) {
     inputEl.value = text;
     inputEl.dispatchEvent(new Event('input'));
@@ -4462,6 +4545,8 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     _turnRunning = viewedInst?.turnRunning === true;
     // 额度墙自动继续横幅：按当前查看会话的 sessionId 取条目。字段缺失（mock 的旧式内联载荷）时模块内保留上一份。
     autoContinueBanner.update({ entries: p?.autoContinue, sessionId: viewedInst?.sessionId || null });
+    // 排队卡片同一个路子。字段缺失 = 后端不支持或 mock 的旧式载荷，见模块头注。
+    queuedMessage.update({ entries: p?.queuedMessages, sessionId: viewedInst?.sessionId || null, startedAt: p?.service?.startedAt ?? null });
 
     // 顶栏主 pill：标题优先 / 无则工作区；title 挂 cwd 供长按辨认
     syncTopContextLabel();
@@ -5256,17 +5341,36 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
   // 新会话的 worktree 意图（勾选态 / 源分支 / 建好的路径）。onChange 只重绘空首页那一块——
   // 整页重绘会把用户已经敲进输入框的字冲掉。
   const newSessionWorktree = createNewSessionWorktree(appContext, {
-    onChange: () => { try { renderWorktreeChips(); } catch { /* 空首页未渲染时无事可做 */ } },
+    onChange: () => { try { renderWorktreeChips(); savedEnvironments.renderChips(); } catch { /* 空首页未渲染时无事可做 */ } },
   });
   // 「这一个新会话页」的标识：离线重放时同一页的几条并成一个会话、另开的一页各开各的（见 compose-page.js）
   const composePage = createComposePage();
-  // 两个子控制器只管各自半边的数据；sheet 开合与 tab 切换归 workspacePanel 统一持有
+  const contextPanel = createContextPanel(appContext, {
+    $, el, haptic, openSheet, closeSheet, appConfirm,
+    getInstanceId: () => viewingInstanceId,
+    getStatusPayload,
+    getCompactState: () => ({
+      mirrorReadonly: Boolean(mirrorReadonlySid),
+      turnRunning: _turnRunning,
+      pendingPrompt: approvals.hasPending() || elicitationSheet.hasPending(),
+      hasAttachments: attachments.items().length > 0,
+    }),
+    compactSession,
+  });
+  const sessionOutputs = createSessionOutputs(appContext, {
+    el,
+    haptic,
+    getSessionId: () => displayedSessionId,
+    openFile: path => workspacePanel.openFile(panelCwd(), worktreeGoneNotice(), { path, line: null }),
+  });
+  // 子控制器只管各自半边的数据；sheet 开合与 tab 切换归 workspacePanel 统一持有
   workspacePanel = createWorkspacePanel(appContext, {
     closeSheet,
     openSheet,
     haptic,
     fileBrowser,
     gitChanges,
+    sessionOutputs,
   });
   // #399：把手下拉走面板自己的 close（含未保存编辑丢弃确认），不要直接 closeSheet
   setGestureDismiss(workspaceModal, () => { void workspacePanel.close(); });
@@ -5301,6 +5405,29 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     getScratchRoot: () => projectsState.scratchRoot(),
     getFoldersReadonly: () => projectsState.foldersReadonly(),
     onPick: cwd => startNewSessionIn(cwd),
+  });
+  // 新会话页的「环境」：一次带上文件夹、模型、effort、worktree
+  const savedEnvironments = createSavedEnvironments({
+    $, el, socket, openSheet, closeSheet, appConfirm, haptic, messagesEl,
+    getCurrent: () => ({
+      cwd: currentCwd,
+      model: modelInput.dataset.fullModel || modelInput.value,
+      effort: currentEffort,
+      worktree: newSessionWorktree.isEnabled(),
+    }),
+    canSave: cwd => Boolean(cwd) && !projectsState.isNoFolder(cwd),
+    applyToCompose: async env => {
+      if (env.cwd !== currentCwd) startNewSessionIn(env.cwd);
+      composerControls.pickModel(env.model || 'default');
+      // 不走 effortSelect：候选按当前模型渲染，选项列表里没有的档会被静默丢掉。服务端在没有实例时记成待应用档
+      socket.emit('user:setEffort', { level: env.effort });
+      // worktree 当场勾上，不等分支：sheet 已经关了，这时发出的第一条要是没带意图，改动就全落到主工作树。
+      newSessionWorktree.setEnabled(env.worktree);
+      const { loadError } = await newSessionWorktree.ensureBranches(env.cwd);
+      // 只有确认不是 git 仓库才取消。超时、读分支失败时 isAvailable 同样是假，但那不等于没有 worktree：
+      // 留着意图，建不出来服务端会整条失败并说清原因，取消的话改动就静默落到主工作树了。
+      if (env.cwd === currentCwd && !loadError && !newSessionWorktree.isAvailable()) newSessionWorktree.setEnabled(false);
+    },
   });
   // ⑧ 推送内容预览：本地偏好读写 + 改动时（若已授权通知权限）立即重新订阅，把新 prefs.preview 带给服务端
   // ——不重新订阅的话，服务端那份旧订阅记录的 prefs 就跟本地开关脱节，下次推送还是按旧偏好选 body。
@@ -5358,7 +5485,12 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
   // 面板内三块始终展开磁贴（方案 A），onOpen 只需回填摘要 title。
   const settings = createSettingsController(appContext, {
     alerts, haptic, syncPrefs: false,
-    onOpen: () => { syncDefaultsPillTitle(); renderSideQuestionStats(); },
+    onOpen: () => {
+      syncDefaultsPillTitle();
+      renderSideQuestionStats();
+      // 判据同 reloadCurrentFromHistory 自己的守卫：没在看会话时无历史可重载
+      $('settingsReloadSession')?.classList.toggle('hidden', !displayedSessionId);
+    },
   });
   // 侧栏与 sheet 同为 z-40：不先收侧栏，弹出的面板会和左侧抽屉叠在一起。
   // 必须抢在下面 createSettingsController 的 bind() 之前注册——listener 按注册顺序触发，
@@ -5738,6 +5870,7 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
   }
 
   const emptySurfaces = createEmptySurfaces(appContext, {
+    savedEnvironments,
     $, approvals, baseName, btnHome, btnNew, btnSessions, dashUnreadMark, el, elicitationSheet, folderPicker, haptic,
     hideStatuslineWrap, inputEl, messagesEl, modelInput, newSessionWorktree, openLeftSidebar, panelCwd,
     perfTrace, pillEffortText, pillPermText, prefetchHistory, projectsState, scrollToBottom, showAccessHelp, socket, topContextChanges,
@@ -6068,24 +6201,13 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     btn.addEventListener('click', reloadSessionByHand);
     bar.appendChild(btn);
   }
-  // 手动重载（提示条上的「重新加载」与顶栏「⋯」）：clearView 连审批 / 提问卡一起清，session:history 又不带待办——
+  // 手动重载（提示条上的「重新加载」与会话设置里那一行）：clearView 连审批 / 提问卡一起清，session:history 又不带待办——
   // 画完后照重连那条路补一次 sync:since，用回执里的 pending 快照重建，否则服务端还在等批、手机上却没了卡（#354 review）
   function reloadSessionByHand() { reloadCurrentFromHistory(() => requestSync({ probe: false })); }
 
-  // 顶栏「⋯」→「重新加载本会话」（#307）：原地按钮只挂在已知的两处停下的地方上，别的路径停住时靠这一项。
-  // 没在看会话时（首页等）不可点，判据同 reloadCurrentFromHistory 自己的守卫。
-  const moreModal = $('moreModal');
-  const closeMoreMenu = () => { if (moreModal?.classList.contains('sheet-open')) closeSheet(moreModal); };
-  $('btnMore')?.addEventListener('click', () => {
-    if (!moreModal) return;
-    const item = $('moreReloadSession');
-    if (item) item.disabled = !displayedSessionId;
-    openSheet(moreModal);
-  });
-  $('moreReloadSession')?.addEventListener('click', () => { closeMoreMenu(); reloadSessionByHand(); });
-  $('moreCancel')?.addEventListener('click', closeMoreMenu);
-  moreModal?.addEventListener('click', e => { if (e.target === moreModal) closeMoreMenu(); });
-  moreModal?.addEventListener('keydown', e => { if (e.key === 'Escape') closeMoreMenu(); });
+  // 会话设置里的「重新加载本会话」（#307）：原地按钮只挂在已知的两处停下的地方上，别的路径停住时靠这一项。
+  $('settingsReloadSession')?.addEventListener('click', () => { settings.close(); reloadSessionByHand(); });
+  createHeaderMenu({ $, haptic });
 
   // noticeBar：loadHistory 刚插的那条「加载了 N 条」提示条。渲染半路停下时，在它上面给「重新加载」（offerHistoryReload）。
   // superseded：loadHistory 传入，这一轮之后同实例又发起了加载时为真（见 processChunk 开头）。

@@ -471,6 +471,87 @@ body.ccm-sheet-open #messages {
 }
 /* 顶栏左侧延迟胶囊：比中间 project pill 更小一号，同 sunk/软边/圆角语汇；
    不做成按钮（无 hover scale），避免与工作区入口抢主操作。色阶由 JS 叠 text-*。 */
+/* 顶栏「⋯」下拉（app/header-menu.js）：锚在按钮下方、右对齐，不带遮罩。
+   隐藏靠 Tailwind 的 .hidden，所以这里别写 display。
+   它长在 header 的层叠上下文里，自身 z-index 跨不出去：待批设备卡片（z-30）会压住它，日志点不到（P0-15g）。
+   所以开着时抬一下 header，收起即回，header < cards < modal 的常态层级不变。
+   特异性刻意低于 body.nav-escape header：审批挂着时 header 要留在 45，不能被这条拉回 35。 */
+header.header-menu-open {
+  z-index: 35;
+}
+.header-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 11rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+  z-index: 30;
+}
+.header-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  width: 100%;
+  min-height: 46px;
+  padding: 0 0.75rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--ink);
+  text-align: left;
+}
+.header-menu-item + .header-menu-item {
+  border-top: 1px solid var(--line-soft);
+}
+.header-menu-item:active {
+  background: var(--surface-sunk);
+}
+.header-menu-item svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: var(--ink-soft);
+}
+/* 上下文面板的分段色（app/context-panel.js）。按占用排名给：0 是占得最多的那一类，不代表某个固定类别。
+   轨道底色就是空闲，所以 free 的色块和轨道同色。 */
+.context-bar,
+.ctx-tone-free { background: var(--line); }
+.ctx-tone-0 { background: #2f80d8; }
+.ctx-tone-1 { background: #e8622c; }
+.ctx-tone-2 { background: #12a58a; }
+.ctx-tone-3 { background: #f2a20c; }
+.ctx-tone-4 { background: #8f7bd8; }
+.ctx-tone-other { background: var(--ink-faint); }
+.ctx-tone-buffer,
+.ctx-tone-deferred { background: color-mix(in srgb, var(--ink-faint) 45%, transparent); }
+.context-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.context-list summary {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0;
+  font-size: 0.75rem;
+  color: var(--ink-soft);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.context-list summary::-webkit-details-marker { display: none; }
+.context-list summary::before {
+  content: '›';
+  width: 0.625rem;
+  color: var(--ink-faint);
+  transition: transform 0.15s;
+}
+.context-list[open] summary::before { transform: rotate(90deg); }
 .conn-rtt-chip {
   display: inline-flex;
   align-items: center;
@@ -660,7 +741,7 @@ header {
     gap: 0.5rem !important;
   }
   .top-context-pill {
-    max-width: min(100%, 46vw);
+    max-width: 100%;
   }
 
   #messages {
@@ -1006,6 +1087,29 @@ header {
     width: 0.7rem;
     height: 0.7rem;
     border-radius: 0.12rem;
+    background: currentColor;
+  }
+  /* 排队时停止退到这里：视觉 26px，描边不实心，和实心的主位分得开（两颗同色实心圆挨着容易误触）。
+     左右各留 6px，热区只扩到间隙里：叠到回形针上的话，点附件边缘会停掉这一轮（同 O98）。高度够 44px。 */
+  #btnStopInline {
+    width: 1.625rem;
+    height: 1.625rem;
+    margin-inline: 0.375rem;
+    border: 1.5px solid var(--activity);
+    background: transparent;
+    color: var(--activity);
+  }
+  .chat-input-pill #btnStopInline::after {
+    top: -0.625rem;
+    bottom: -0.625rem;
+    left: -0.375rem;
+    right: -0.375rem;
+  }
+  #btnStopInline .btn-send-stop-icon {
+    display: block;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 0.1rem;
     background: currentColor;
   }
 

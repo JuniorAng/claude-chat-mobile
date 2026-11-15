@@ -213,6 +213,7 @@ These boundaries do not replace each other:
   - **A ticket is not a pass**: it only says "an approved device asked for this file". Every request re-checks the public JWT, device trust (bound to the issuing device; local and Access connections are not in the trusted list, so they are not bound) and connected-folder scope, so once a device is revoked or a folder disconnected the next request fails (a response already in flight finishes).
   - The residual risk is that the URL is the credential: on a non-IdP entry, a leaked URL can fetch that one file for up to 30 minutes. Tickets stay out of the rate-limit bucket: 256 bits cannot be brute-forced, and retries with an expired ticket would lock out the owner's own IP.
   - Same-origin inline rendering is limited to bitmaps, audio and video (`FILE-04`); everything else downloads. A model-written `.html` or `.svg` rendered on CCM's origin could read the token and tamper with approvals.
+- The workspace Outputs tab is computed on the server from the transcript (`app/src/sessions/session-outputs.js`, `session:outputs`): it collects files created by Write and local file links in assistant prose, not Edit or links with line numbers. Paths are model-written, so each one goes through the same scope gate as `file:open`. Out-of-scope paths return only a count, never the path, and do not record `scope_violation`. Files produced by Bash have no structured record, so they appear only if the assistant links them.
 
 See the [README security model](../README.en.md#security-model) for the concise boundary list and [deployment and operations](deployment.md) for network topology.
 
@@ -238,6 +239,7 @@ See the [README security model](../README.en.md#security-model) for the concise 
 - `app/src/agent/agent.js`: `AgentSession`, SDK mapping, permission gate, and ring buffer.
 - `app/src/server/mirror-engine.js`: catch-up scheduling and the mirror state machine (owns its state).
 - `app/src/server/auto-continue.js` / `app/src/agent/quota-auto-continue.js`: usage-limit auto-continue scheduling (owns its state) and its pure decisions.
+- `app/src/server/send-gate.js`: the send gate. `prepare` only decides whether the instance can be written to, `deliver` only sends; unattended mode also checks for another driver and never swaps the instance.
 - `app/src/sessions/history.js`: transcript reading, history rebuild, and pure mirror-decision functions.
 - `app/src/sessions/resume-anchor.js`: predicts which chain a CLI resume will pick up, plus the send gate for "resuming would leave part of the conversation out".
 - `app/src/ops/cli-hooks-bridge.js` / `app/src/ops/cli-statusline-bridge.js`: CLI signal and snapshot consumers.

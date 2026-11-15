@@ -199,6 +199,8 @@ CLI 侧这条路有三个**静默失败**边界——都返回成功、都不抛
 | `cost` / `duration` | 会话累计 | snapshot.cost | est $ / 时长 |
 | `rate` 5h/7d | `fetchUsage` rate_limits | snapshot.rate | 颜色阈值；可标 snapshot |
 | `git` | 本机 `git status` 三分 | 同（cwd 事实） | `+staged !mod ?untracked ↑↓` |
+| `git.worktree` | 本机 git：`--git-dir` 与 `--git-common-dir` 不同即 linked worktree | 同（cwd 事实） | 展开态末行的 `worktree` 标记；不按路径长相猜，仓库外的平级 worktree 也要标出来 |
+| `cwd` | 会话工作目录 | 路由 cwd，缺省取 snapshot.cwd（CLI 的 `workspace.current_dir`） | 展开态末行：`本电脑 · [worktree ·] 完整路径`，长路径只在分隔符处折行。**不进**「复制」文本：那份是贴公开 issue 的，路径里有本机用户名 |
 | `lines` | usage.session 改行 | cost.total_lines_* | 会话工具 +/− |
 | `turn` | turnStartedAt / outTokens | — | 动态 ✻ 秒表行 |
 | `session.id` / `version` | sessionId / versions.cli | bridge | sid / v |
@@ -228,6 +230,23 @@ CLI 侧这条路有三个**静默失败**边界——都返回成功、都不抛
 `getContextUsage` 在 CLI 侧是 `/context` 拆账（按类别 `count_tokens`），不是读内存。statusline 的 10s tick 只刷新 git；占用结果缓存在 `agent.ctxWindowCache`，只在无窗口 / 模型变 / `compact_boundary` 失效时重拉。流式 `onUsage` 用 lastUsage 单调上调占用，不重打 RPC。
 
 **锚点**：`app/src/ops/statusline.js` `fetchAndAdoptContextUsage` / `shouldFetchContextUsage` / `readCachedCtxWindow` / `cacheCtxWindow` / `invalidateCtxOccupancy` · `tests/unit/display-contracts.test.mjs`（「ctx 窗口：无运行时真值时不出 %（不按模型名硬造分母）」） · `tests/invariants/statusline.test.mjs`（tick 不重打）
+
+### 3.5 上下文面板
+
+状态栏 ctx 段点进去的独立 sheet，对应 CLI 的 `/context`，不是 statusline 的一部分。状态栏文案不因它改变。
+
+| 项 | 契约 |
+|----|------|
+| **取数** | 打开时才取，不进 10s tick：先 `summary`（本地估算，零请求），再 `full`（校准）。CLI 2.1.x 实测 `full` 首次打一轮 `count_tokens`，之后同一进程 0 发，跨回合也是 |
+| **估算标注** | `summary` 的数字可能和 `full` 差得不小，到 `full` 回来之前必须写明是估算 |
+| **距自动压缩** | `autoCompactThreshold - totalTokens`。**禁止**拿 `kind:'free'` 那一行当答案：真 CLI 上 buffer 不一定单独成行，free 会多算预留的 3.3 万 |
+| **明细** | 常显，它是分段条的图例。列 token 大于 0 的行：已用按 token 降序，然后 buffer、free、deferred。`deferred` 不占窗口，百分比写 `—`。行名用 CLI 给的 `name`，不翻译 |
+| **分段色** | 对齐桌面端：连 buffer 最多 5 段，放不下时前几名彩色，其余并成灰色 `other`。**颜色按占用排名给，不按类别**，同一类别在不同会话里颜色可以不同。CLI 给的 `color` 是它的主题名，不用 |
+| **列表** | MCP 工具、记忆文件各一个可展开列表，带数量，默认收起。`full` 档里延迟加载的工具 token 是 0，写 `—` |
+| **CLI 驾驶** | 不向实例要数据，只显示 bridge 给的总量并说明 |
+| **压缩会话** | 走 `send()` 发 `/compact`，草稿还原。有待发附件、回合在途、有待答复、只读时不可点，原因写在按钮旁（`send()` 的提示在消息流里，被面板盖着） |
+| **不做** | 自动压缩阈值设置（写 CLI settings，影响超出当前会话） |
+| **锚点** | `tests/unit/logic-context-panel.test.mjs` · `tests/unit/context-usage-socket.test.mjs` · E2E P0-CTX-\* |
 
 ---
 

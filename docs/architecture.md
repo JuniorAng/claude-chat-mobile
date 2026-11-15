@@ -229,6 +229,7 @@ IdP 管的公网 Host 上是「对方已过 IdP」，其余入口上是「对方
   - **票据不是通行证**：它只说明「有台已批准的设备要过这个文件」。每次请求都重查公网 JWT、设备信任（绑定签发设备；本机和经 Access 的连接不在信任表里，不绑）和已连接文件夹范围，吊销设备、断开文件夹后下一个请求就取不到（已经在传的响应会传完）。
   - 残余风险是 URL 即凭据：非 IdP 入口上 URL 泄露后，30 分钟内能取这一个文件。票据不进限速桶：256 位暴破不动，而过期票据的重试会把自己的 IP 锁掉。
   - 同源内联只放位图和音视频（`FILE-04`），其余一律下载：模型写的 `.html`、`.svg` 按 CCM 的源渲染就能读走令牌、操纵审批。
+- 工作区「产出」tab 的列表由服务端从 transcript 算（`app/src/sessions/session-outputs.js`，`session:outputs`）：收 Write 新建的文件和助手正文里的本地文件链接，不收 Edit 和带行号的链接。路径是模型写的，逐条过 `file:open` 同一道范围门，范围外只回数量，不回路径，也不记 `scope_violation`。Bash 生成的文件没有结构化记录，助手贴了链接才进得来。
 
 安全摘要见 [README 安全边界](../README.md#安全边界)，部署拓扑见[部署与运维](deployment.md)。
 
@@ -276,7 +277,7 @@ Web 侧那份列表经 `agent:event` 的 `trusted_devices` 下发，**载荷里�
 
 抑制策略按「用户是否可能看不到」分档，而不是按事件重要性：
 
-- **审批、提问、MCP 表单 / 授权（elicitation）、后台任务完成：无条件推。** 这几类都意味着有人在等一个动作，而用户此刻可能锁屏或在别的 app 里。
+- **审批、提问、MCP 表单 / 授权（elicitation）、后台任务完成、排队消息转未发送：无条件推。** 这几类都意味着有人在等一个动作，而用户此刻可能锁屏或在别的 app 里。未发送那条例外的是用户自己点的停止和关闭会话：那是他刚做的事。
 - **回合完成的 `result`、模型静默告警 `gateway_stall`：仅当 approved 房间存在前台可见连接、且那个连接正看着这条会话时才抑制。** 前台判据是客户端主动上报的 `client:presence`，**不是 socket 是否连着**——手机切后台时 socket 常常还活着，拿连接状态当判据会让用户收不到本该收到的完成通知。
 
 能产出推送的只有下面这些，其余一概不推：
@@ -292,8 +293,9 @@ Web 侧那份列表经 `agent:event` 的 `trusted_devices` 下发，**载荷里�
 | 新设备握手 | 🔐 新设备请求接入 | 不走 `agent:event` |
 | CLI hooks 的 `Stop` / `Notification` | ✅ 终端会话完成一轮 / ⚠️ 终端会话需要你 | 不走 `agent:event` |
 | presence 跳变为「无前台」且此刻有实例在跑 | ⏳ 任务仍在后台运行 | 不走 `agent:event` |
+| 排队消息转未发送（用户点的停止、关闭会话除外） | ⏸ 排队消息没有发出 | 无条件，不走 `agent:event` |
 
-`agent:event` 的 type（`AGENT_EVENT_TYPES`）里只有前六种命中，其余全部落 `default → null`——工具调用、流式文本、模型切换、压缩边界、`api_retry`、普通 system notice 一条都不推。后三条不属于任何 envelope type，**刻意拆成独立函数而非塞进那个 switch**：`NOTIFY_CATEGORY` 的节流键也按 type 建，混进去会让「type 对应真实 envelope 类型」这条隐含契约失效。
+`agent:event` 的 type（`AGENT_EVENT_TYPES`）里只有前六种命中，其余全部落 `default → null`——工具调用、流式文本、模型切换、压缩边界、`api_retry`、普通 system notice 一条都不推。后四条不属于任何 envelope type，**刻意拆成独立函数而非塞进那个 switch**：`NOTIFY_CATEGORY` 的节流键也按 type 建，混进去会让「type 对应真实 envelope 类型」这条隐含契约失效。
 
 `task_notification` 只认**真后台任务**。CLI 把跑得久的前台 Bash 也建模成 task（`task_type: local_bash`、`is_backgrounded: false`），完成时走同一条通道且全程不发 `background_tasks_changed`——所以「不在 `bgTasks` 里」不能当判据，唯一可靠的是 `task_started` 上的 `is_backgrounded`（`task_notification` 自己不带这个字段）。不过滤的话，每条跑过几秒的前台命令都会被播报成「后台任务完成」并打到锁屏手机上。
 
@@ -340,10 +342,11 @@ Web 侧那份列表经 `agent:event` 的 `trusted_devices` 下发，**载荷里�
 两者都走 `metrics.label()` 这张非数值上下文表，不进 `/metrics` 的数值面。
 
 安全日志段读 `audit:get`，这是 `data/audit-records.json` 的唯一读取面：只读、过 deviceApproved 闸、不开 HTTP 端点。
+读取时连续发生的相同记录折成一行（×N），周期性刷屏占不满面板那 20 行；盘上的记录不动。
 
 ### 服务告警与「需要你」是不同轴，绝不混判
 
-- 顶栏 chip / 角标只表达「点一下就能处理」的待办（审批、提问）。
+- 顶栏 chip / 角标只表达「点一下就能处理」的待办（审批、提问、没发出去的排队消息：点进去取回）。
 - 服务告警只活在抽屉「服务」小节与服务状态面板里。
 
 把推送投递失败混进「需要你(N)」会让那个数字失去含义：用户点进去发现无事可做，下次就不再信它。
@@ -354,6 +357,7 @@ Web 侧那份列表经 `agent:event` 的 `trusted_devices` 下发，**载荷里�
 - `app/src/agent/agent.js`：`AgentSession`、SDK 映射、权限闸门与环形缓冲。
 - `app/src/server/mirror-engine.js`：catchUp 追平调度与镜像状态机（状态自持）。
 - `app/src/server/auto-continue.js` / `app/src/agent/quota-auto-continue.js`：额度墙到点自动继续的调度（状态自持）与判定纯函数。
+- `app/src/server/send-gate.js`：发送闸。`prepare` 只判能不能往实例写，`deliver` 只发；无人值守模式另查驾驶员、不置换。
 - `app/src/sessions/history.js`：transcript 读取、历史重建与镜像判定纯函数。
 - `app/src/sessions/resume-anchor.js`：预测 CLI 续接会接上哪条链，以及「续接会丢掉一段对话」的发送闸。
 - `app/src/ops/cli-hooks-bridge.js` / `app/src/ops/cli-statusline-bridge.js`：CLI 侧信号与快照消费。

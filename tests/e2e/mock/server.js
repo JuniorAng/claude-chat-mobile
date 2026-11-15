@@ -275,6 +275,19 @@ let mockServerLogMissing = false;
 // 按 sessionId 归键的额度墙「到点自动继续」横幅数据）。只由 broadcastAutoContinue 带出——其余十几处内联
 // instances 载荷不带这个字段，前端对「缺字段」的约定正是保留上一份，所以不必逐处补。
 let mockAutoContinue = [];
+// 消息排队（真 server：src/server/message-queue.js）。默认不下发 queuedMessages：等于一台没升级的后端，现有用例全程走这条路。
+// /__queue-arm 之后才带，前端才给排队入口。真全文放另一张表，快照只有预览，同真 server。
+let mockQueueEnabled = false;
+let mockQueuedMessages = [];
+let mockQueuedFull = new Map();
+let mockQueueLog = [];
+const mockQueueField = () => (mockQueueEnabled ? { queuedMessages: mockQueuedMessages } : {});
+// 服务端照常处理、回执扣住：造「ack 丢了」和「回执到之前用户切走了」。/__queue-ack-hold 打开，/__queue-ack-flush 放行。
+let mockQueueAckHold = null;
+// 未发送条目进「需要你」：mock 全程不带 needsYou（见 transport.js），用例要验这一行才用 /__queue-needs-you 打开。
+// 只把转未发送的条目原样投出去，哪些原因该进由真 server 的 heldNeedsAttention 决定，这里不复刻。
+let mockQueueNeedsYou = false;
+let mockQueueHeldAcks = [];
 // WORKDIRS 的可变状态：env:set 收到数组时更新，后续 env:get 回显——
 // 这样 E2E 验的是「提交的真是数组、且 sessionLimit 原样回来了」这条端到端语义，
 // 而不只是「点了保存按钮」。收到非数组时**不更新**，正是真 server 校验会拒的那一档。
@@ -670,6 +683,14 @@ function createMockFolderTree() {
   };
 }
 let mockFolderTree = createMockFolderTree();
+let mockEnvironments = []; // 保存的环境：/__set-environments 预置，environments:save 增改
+let mockBranchesHeld = null; // 数组＝git:branches 的回执先扣着，/__release-branches 才放行：确定性地撑开「分支还在路上」的窗口
+// /__release-branches?reply= 的三种回执，形状同真 server 的 git:branches（not_git 与失败要分开，前端判据不同）
+const MOCK_BRANCH_REPLIES = {
+  ok: { ok: true, branches: ['dev', 'main', 'feature/login'], current: 'dev' },
+  git_failed: { ok: false, code: 'git_failed', error: '读取分支失败' },
+  not_git: { ok: false, code: 'not_git', error: '读取分支失败' },
+};
 let mockAddedFolders = []; // folders:add 加进来的（绝对路径），并进 mockDirs()
 let mockFoldersAddError = null; // test:folders-readonly：模拟工作区列表来自环境变量的安装（真 server 回 source_readonly）
 let mockAutoModeDisabled = false; // /__arm-auto-mode-disabled：本区 settings 写了 disableAutoMode（#461）
@@ -691,7 +712,13 @@ const mockFolderRelOk = rel => typeof rel === 'string' && !rel.startsWith('/') &
 let mockScenarioErrors = [];
 
 function resetMockState() {
+  mockSessionOutputs = null;
+  mockContextUsage = null;
+  mockContextUsageCalls = [];
+  mockHeldContextFull = null;
   taskOutputPolls = 0;
+  mockEnvironments = [];
+  mockBranchesHeld = null;
   mockResetGeneration += 1;
   resetAuthCooldown();
   mockApproveLog = [];
@@ -788,6 +815,13 @@ function resetMockState() {
   mockAccessProtected = false;
   mockServerLogMissing = false;
   mockAutoContinue = [];
+  mockQueueEnabled = false;
+  mockQueuedMessages = [];
+  mockQueuedFull = new Map();
+  mockQueueLog = [];
+  mockQueueAckHold = null;
+  mockQueueHeldAcks = [];
+  mockQueueNeedsYou = false;
   mockEnvOverridden = new Set();
   mockWorkdirsList = [
     { path: '/Users/you/code/claude-chat-mobile' },
@@ -1045,6 +1079,46 @@ app.post('/__release-device-denial', (_req, res) => {
   heldDeviceDenial = null;
   if (release) release();
   res.json({ released: !!release });
+});
+
+app.post('/__hold-branches', (_req, res) => {
+  mockBranchesHeld = [];
+  res.json({ ok: true });
+});
+
+app.get('/__held-branches', (_req, res) => {
+  res.json({ cwds: (mockBranchesHeld ?? []).map(({ cwd }) => cwd) });
+});
+
+app.post('/__release-branches', (req, res) => {
+  const held = mockBranchesHeld ?? [];
+  // 按 cwd 放行：A 的旧回执到达时，B 必须仍在加载，才能验到选环境 await 后的文件夹守卫。
+  const released = req.query.cwd ? held.filter(item => item.cwd === req.query.cwd) : held;
+  mockBranchesHeld = req.query.cwd ? held.filter(item => item.cwd !== req.query.cwd) : null;
+  for (const { ack } of released) ack(MOCK_BRANCH_REPLIES[req.query.reply] ?? MOCK_BRANCH_REPLIES.ok);
+  res.json({ released: released.length });
+});
+
+app.post('/__set-environments', (req, res) => {
+  mockEnvironments = JSON.parse(String(req.query.list));
+  res.json({ ok: true });
+});
+
+app.post('/__session-outputs', (req, res) => {
+  mockSessionOutputs = JSON.parse(String(req.query.fixture));
+  res.json({ ok: true });
+});
+
+app.post('/__context-usage', (req, res) => {
+  mockContextUsage = JSON.parse(String(req.query.fixture));
+  mockContextUsageCalls = [];
+  res.json({ ok: true });
+});
+app.get('/__context-usage-calls', (_req, res) => res.json(mockContextUsageCalls));
+app.post('/__release-context-full', (_req, res) => {
+  mockHeldContextFull?.();
+  mockHeldContextFull = null;
+  res.json({ ok: true });
 });
 
 app.post('/__reset', (_req, res) => {
@@ -1578,6 +1652,121 @@ function broadcastAutoContinue() {
   });
 }
 
+function broadcastQueue() {
+  const inst = mockInstances.find(i => i.instanceId === viewingInstanceId) || mockInstances[0];
+  io.emit('agent:event', {
+    seq: 0, epoch: 'server', sessionId: null, ts: Date.now(),
+    type: 'instances', payload: { canRestart: mockCanRestart,
+      viewingInstanceId,
+      viewingCwd: workspaceCwdOf(inst.cwd),
+      ...mockDirFields(),
+      instances: mockInstances, service: mockServicePayload(),
+      ...mockQueueField(),
+      ...(mockQueueNeedsYou ? { needsYou: mockQueuedMessages.filter(e => e.state === 'held').map(e => ({
+        sessionId: e.sessionId, cwd: e.cwd, title: null, reason: 'queued_held', waitingSince: e.heldAt, instanceId: e.instanceId,
+      })) } : {}),
+    },
+  });
+}
+
+function mockQueueEntry({ inst, text, clientMessageId, attachments, state = 'waiting', reason = null }) {
+  return {
+    sessionId: inst.sessionId, instanceId: inst.instanceId, cwd: inst.cwd, clientMessageId, state, reason,
+    preview: String(text ?? '').slice(0, 140), textLength: String(text ?? '').length,
+    attachments: (attachments ?? []).map(({ name, mimeType }) => ({ name, mimeType })),
+    acceptedAt: Date.now(), heldAt: state === 'held' ? Date.now() : null,
+  };
+}
+
+// 排队用例的开场：这个实例有一轮在跑、后端支持排队。这一轮不自己收尾，由下面几个入口驱动。
+// oldBackend=1：同样一轮在跑，但不下发 queuedMessages，等于没升级的后端。
+app.post('/__queue-arm', (req, res) => {
+  const inst = mockInstances.find(i => i.instanceId === viewingInstanceId);
+  mockQueueEnabled = req.query.oldBackend !== '1';
+  inst.state = 'busy';
+  inst.turnRunning = true;
+  broadcastQueue();
+  res.json({ ok: true });
+});
+
+// 回合正常结束，排队的那条发出：result 带 queuedNext，普通 user_message 上屏，再跑完一轮。
+app.post('/__queue-release', (_req, res) => {
+  const inst = mockInstances.find(i => i.instanceId === viewingInstanceId);
+  const entry = mockQueuedMessages.find(e => e.sessionId === inst.sessionId && e.state === 'waiting');
+  const base = { seq: 0, epoch: 'server', sessionId: inst.sessionId, instanceId: inst.instanceId, ts: Date.now() };
+  io.emit('agent:event', { ...base, type: 'result', payload: { messageId: 'msg_q1', durationMs: 100, costUsd: 0, isError: false, models: [], ...(entry ? { queuedNext: true } : {}) } });
+  if (entry) {
+    const full = mockQueuedFull.get(entry.clientMessageId);
+    mockQueuedMessages = mockQueuedMessages.filter(e => e !== entry);
+    io.emit('agent:event', { ...base, type: 'user_message', payload: { text: full.text, uuid: `u-${entry.clientMessageId}`, clientMessageId: entry.clientMessageId } });
+    io.emit('agent:event', { ...base, type: 'result', payload: { messageId: 'msg_q2', durationMs: 100, costUsd: 0, isError: false, models: [] } });
+  }
+  inst.state = 'idle';
+  inst.turnRunning = false;
+  broadcastQueue();
+  res.json({ ok: true });
+});
+
+// 转未发送（额度墙、终端在驾驶这类 mock 造不出来的结局）
+app.post('/__queue-hold', (req, res) => {
+  const inst = mockInstances.find(i => i.instanceId === viewingInstanceId);
+  for (const e of mockQueuedMessages) {
+    if (e.sessionId === inst.sessionId) Object.assign(e, { state: 'held', reason: req.query.reason ?? 'turn_error', heldAt: Date.now() });
+  }
+  inst.state = 'idle';
+  inst.turnRunning = false;
+  broadcastQueue();
+  res.json({ ok: true });
+});
+
+// server 重启：内存里的排队消息作废，startedAt 变了
+app.post('/__queue-restart', (_req, res) => {
+  mockServiceStartedAtOverride = Date.now() + 1000;
+  mockQueuedMessages = [];
+  mockQueuedFull = new Map();
+  const inst = mockInstances.find(i => i.instanceId === viewingInstanceId);
+  if (inst) { inst.state = 'idle'; inst.turnRunning = false; }
+  broadcastQueue();
+  res.json({ ok: true });
+});
+
+// 别的设备排了一条。silent：本端还没收到广播，提交时才撞上 queueFull
+app.post('/__queue-other-device', (req, res) => {
+  const inst = mockInstances.find(i => i.instanceId === viewingInstanceId);
+  const entry = mockQueueEntry({ inst, text: '别的设备排的', clientMessageId: 'other-device' });
+  mockQueuedMessages.push(entry);
+  mockQueuedFull.set(entry.clientMessageId, { text: '别的设备排的这句话的全文' });
+  if (req.query.silent === undefined) broadcastQueue();
+  res.json({ ok: true });
+});
+
+// 别的设备刚取走：本端还没收到广播，点撤回时才撞上 not_found
+app.post('/__queue-vanish', (_req, res) => {
+  mockQueuedMessages = [];
+  res.json({ ok: true });
+});
+
+app.post('/__queue-needs-you', (_req, res) => {
+  mockQueueNeedsYou = true;
+  broadcastQueue();
+  res.json({ ok: true });
+});
+
+app.post('/__queue-ack-hold', (req, res) => {
+  mockQueueAckHold = req.query.event ?? null;
+  res.json({ ok: true });
+});
+
+app.post('/__queue-ack-flush', (_req, res) => {
+  const held = mockQueueHeldAcks;
+  mockQueueHeldAcks = [];
+  mockQueueAckHold = null;
+  held.forEach(flush => flush());
+  res.json({ ok: true });
+});
+
+app.get('/__queue-log', (_req, res) => res.json(mockQueueLog));
+
 // Helper to delay executions to simulate streaming behavior
 const delay = ms => new Promise(res => setTimeout(res, ms));
 
@@ -1755,6 +1944,37 @@ const MOCK_UPLOAD_FILES = new Map([
   ['1700000000001-deadbeef-old.png', MOCK_ATTACH_PNG],
 ]);
 
+// 「产出」tab 的夹具；null = 默认三行（视频、文本、已删除）加两个范围外。
+let mockSessionOutputs = null;
+const defaultSessionOutputs = () => ({
+  items: [
+    { path: 'media/clip.mp4', name: 'clip.mp4', dir: 'media', at: Date.now() - 120000, media: 'video', size: 4, state: 'ok' },
+    { path: 'notes.md', name: 'notes.md', dir: '', at: Date.now() - 600000, media: null, size: 4, state: 'ok' },
+    { path: 'gone.png', name: 'gone.png', dir: '', at: Date.now() - 900000, media: 'image', state: 'missing' },
+  ],
+  outsideCount: 2,
+});
+
+// 上下文面板的夹具，/__context-usage 换；null = summary、full 都立即回。
+let mockContextUsage = null;
+let mockContextUsageCalls = [];
+let mockHeldContextFull = null;
+const mockUsageBody = totalTokens => ({
+  totalTokens, maxTokens: 1000000, percentage: Math.round(totalTokens / 10000),
+  autoCompactThreshold: 967000, isAutoCompactEnabled: true,
+  categories: [
+    { id: 'messages', name: 'Messages', tokens: 684300, kind: 'used' },
+    { id: 'system_tools', name: 'System tools', tokens: 22100, kind: 'used' },
+    { id: 'free_space', name: 'Free space', tokens: 197000, kind: 'free' },
+    { id: 'mcp_tools_deferred', name: 'MCP tools (deferred)', tokens: 68700, kind: 'deferred' },
+  ],
+  mcpTools: [
+    { name: 'mcp__chrome__read_page', serverName: 'chrome', tokens: 2100 },
+    { name: 'mcp__chrome__navigate', serverName: 'chrome', tokens: 0 },
+  ],
+  memoryFiles: [{ path: '~/.claude/CLAUDE.md', tokens: 6800 }],
+});
+
 // 文件链接：file:open 的票据在 mock 里就是 relPath，/f/ 按它回这张表的字节。
 const MOCK_BINARY_FILES = new Map([
   ['media/cover.png', { bytes: MOCK_ATTACH_PNG, mime: 'image/png', media: 'image' }],
@@ -1922,7 +2142,8 @@ io.on('connection', socket => {
         seq: 0, epoch: 'server', sessionId: null, ts: Date.now(),
         type: 'instances', payload: { canRestart: mockCanRestart,
           viewingInstanceId,
-          viewingCwd: workspaceCwdOf(mockInstances.find(i => i.instanceId === viewingInstanceId)?.cwd),
+          // 同 user:setEffort：新会话页没有 viewing 实例，cwd 取 pendingFreshCwd（真 server 的 instancesTo 恒带 viewingCwd）
+          viewingCwd: viewingInstanceId === null ? pendingFreshCwd : workspaceCwdOf(mockInstances.find(i => i.instanceId === viewingInstanceId)?.cwd),
           ...mockDirFields(),
           instances: mockInstances, service: mockServicePayload(),
           defaultPermissionMode: viewingInstanceId === null ? pendingFreshPermissionOrDefault() : undefined,
@@ -1951,7 +2172,8 @@ io.on('connection', socket => {
       seq: 0, epoch: 'server', sessionId: null, ts: Date.now(),
       type: 'instances', payload: { canRestart: mockCanRestart,
         viewingInstanceId,
-        viewingCwd: workspaceCwdOf(mockInstances.find(i => i.instanceId === viewingInstanceId)?.cwd),
+        // 新会话页没有 viewing 实例：cwd 得取 pendingFreshCwd，给空的话前端 currentCwd 被清掉（真 server 这条路径不广播 instances）
+        viewingCwd: viewingInstanceId === null ? pendingFreshCwd : workspaceCwdOf(mockInstances.find(i => i.instanceId === viewingInstanceId)?.cwd),
         ...mockDirFields(),
         instances: mockInstances, service: mockServicePayload(),
         defaultPermissionMode: viewingInstanceId === null ? pendingFreshPermissionOrDefault() : undefined,
@@ -3337,9 +3559,34 @@ io.on('connection', socket => {
   });
   // 新会话的「源分支」选择器。真 server 走 git for-each-ref；这里给一组固定分支，
   // 让 E2E 能验"点开能选、选中回填"而不依赖宿主机有没有 git 仓库。
-  socket.on('git:branches', (_payload, ack) => {
+  socket.on('git:branches', (payload, ack) => {
     if (typeof ack !== 'function') return;
-    ack({ ok: true, branches: ['dev', 'main', 'feature/login'], current: 'dev' });
+    if (mockBranchesHeld) mockBranchesHeld.push({ cwd: payload?.cwd, ack });
+    else ack(MOCK_BRANCH_REPLIES.ok);
+  });
+  // 保存的环境（同真 server 的 socket-environments）：存在内存里，文件夹断开由预置数据的 available 声明
+  socket.on('environments:list', (_payload, ack) => {
+    if (typeof ack !== 'function') return;
+    ack({ ok: true, environments: mockEnvironments.map(e => ({ available: true, ...e })) });
+  });
+  socket.on('environments:save', (payload, ack) => {
+    if (typeof ack !== 'function') return;
+    const name = String(payload?.name ?? '').trim();
+    if (!name) return ack({ ok: false, error: 'invalid_name' });
+    if (mockEnvironments.some(e => e.name === name && e.id !== payload.id)) return ack({ ok: false, error: 'duplicate_name' });
+    const environment = {
+      id: payload.id || `mock-env-${mockEnvironments.length + 1}-${Date.now()}`,
+      name, cwd: payload.cwd, model: payload.model ?? null, effort: payload.effort ?? null, worktree: payload.worktree === true,
+    };
+    mockEnvironments = payload.id
+      ? mockEnvironments.map(e => (e.id === payload.id ? environment : e))
+      : [...mockEnvironments, environment];
+    ack({ ok: true, environment });
+  });
+  socket.on('environments:delete', (payload, ack) => {
+    if (typeof ack !== 'function') return;
+    mockEnvironments = mockEnvironments.filter(e => e.id !== payload?.id);
+    ack({ ok: true });
   });
   socket.on('git:diff', (payload, ack) => {
     if (typeof ack !== 'function') return;
@@ -3401,6 +3648,28 @@ io.on('connection', socket => {
     if (relPath === 'media') return callback({ ok: true, root: cwd, relPath, kind: 'dir', name });
     const binary = MOCK_BINARY_FILES.get(relPath);
     callback({ ok: true, root: cwd, relPath, kind: 'file', name, size: binary?.bytes.length ?? 0, media: binary?.media ?? null, url: `/f/${encodeURIComponent(relPath)}` });
+  });
+
+  // 「产出」tab：回包形态同 socket-files.js 的 session:outputs，内容由 /__session-outputs 换。
+  socket.on('session:outputs', (payload, callback) => {
+    if (typeof callback !== 'function') return;
+    if (mockSessionOutputs?.silent) return; // 前端已 pull、后端没重启：旧后端不认这个事件，ack 永远不来
+    if (mockSessionOutputs?.error) return callback({ ok: false, error: mockSessionOutputs.error });
+    callback({ ok: true, ...(mockSessionOutputs ?? defaultSessionOutputs()) });
+  });
+
+  // 上下文面板：回包形态同 socket-context.js。summary 故意比 full 大，用例分得清谁到了。
+  socket.on('context:usage', ({ detail } = {}, callback) => {
+    if (typeof callback !== 'function') return;
+    mockContextUsageCalls.push(detail);
+    const fixture = mockContextUsage ?? {};
+    if (fixture.silent) return; // 前端已 pull、后端没重启：旧后端不认这个事件，ack 永远不来
+    if (fixture.unavailable) return callback({ ok: false, code: 'unavailable' });
+    if (detail === 'summary') return callback({ ok: true, detail, ...mockUsageBody(910000) });
+    if (fixture.fullFails) return callback({ ok: false, code: 'failed' });
+    const reply = () => callback({ ok: true, detail, ...mockUsageBody(770000) });
+    if (fixture.holdFull) mockHeldContextFull = reply;
+    else reply();
   });
 
   // 文件浏览：browse:read（契约内事件；仅实现文本 fixture——附件的 base64 分片已归 attachment:read）。
@@ -5646,7 +5915,7 @@ io.on('connection', socket => {
       },
     },
     {
-      // 排队已移除：模拟「一轮在跑」——发送闸关上（turnRunning）、主按钮变停止钮、常驻提示行出现。
+      // CLI 侧排队已移除：模拟「一轮在跑」——发送闸关上（turnRunning）、主按钮变停止钮、常驻提示行出现。
       // 1.2s 后轮次结束自动解锁，供 spec 断言恢复可发送。
       command: 'test:turn-running',
       run: async ({ activeInst }) => {
@@ -6892,7 +7161,7 @@ io.on('connection', socket => {
         type: 'instances', payload: { canRestart: mockCanRestart, viewingInstanceId, viewingCwd: workspaceCwdOf(replaySwapInst.cwd), ...mockDirFields(), instances: mockInstances, service: mockServicePayload() },
       });
     }
-    // 在途轮拒收（排队已移除）：镜像真 server 的 busy 负 ack。判据用 turnRunning 而非 state==='busy'——
+    // 在途轮拒收（CLI 侧排队已移除）：镜像真 server 的 busy 负 ack。判据用 turnRunning 而非 state==='busy'——
     // 只有显式模拟在途轮的场景（test:turn-running）才置它，别的 busy 场景仍走 mock 的"总是成功"语义。
     // 闸按这条消息的目标实例判（同真 server）：带了还活着的 instanceId 就是它，不是眼下查看的那个——
     // 后台会话排着的离线条目（O66 review ②）要撞上的是它自己那个会话的在途轮。实例号已不在（置换换了号）
@@ -6904,6 +7173,19 @@ io.on('connection', socket => {
     }
     if (outboxAckHold && payload?.fromOutbox === true) {
       outboxAckHold.push(() => { if (typeof ack === 'function') ack({ ok: true, instanceId: payload?.instanceId || viewingInstanceId || 'inst_fresh' }); });
+      return;
+    }
+    if (gateInst?.turnRunning === true && payload?.queue === true && mockQueueEnabled) {
+      mockQueueLog.push({ text: payload.text, instanceId: payload.instanceId, sessionId: payload.sessionId, queue: true, attachments: payload.attachments ?? null });
+      if (mockQueuedMessages.some(e => e.sessionId === gateInst.sessionId)) {
+        if (typeof ack === 'function') ack({ ok: false, error: '已有一条排队消息，先处理它', busy: true, retryable: false, queueFull: true });
+        return;
+      }
+      mockQueuedMessages.push(mockQueueEntry({ inst: gateInst, text: payload.text, clientMessageId: payload.clientMessageId, attachments: payload.attachments }));
+      mockQueuedFull.set(payload.clientMessageId, { text: payload.text, model: payload.model, attachments: payload.attachments });
+      broadcastQueue(); // 先广播后 ack，前端靠这个顺序对账
+      if (mockQueueAckHold === 'submit') { mockQueueHeldAcks.push(() => ack?.({ ok: true, queued: true, instanceId: gateInst.instanceId, sessionId: gateInst.sessionId })); return; }
+      if (typeof ack === 'function') ack({ ok: true, queued: true, instanceId: gateInst.instanceId, sessionId: gateInst.sessionId });
       return;
     }
     if (gateInst?.turnRunning === true) {
@@ -7742,6 +8024,19 @@ io.on('connection', socket => {
   // 否则「跳过此问题」只能发出 interrupt 却关不掉弹窗（前端故意不乐观关窗）。
   // 注意：agent:event 带 activeEpoch 时 seq 必须单调递增——前端 `ev.seq <= lastSeq` 会丢弃回退 seq，
   // 所以这里绝不能发 seq:0（question 已是 seq:3 时会把 resolved 整条滤掉）。
+  // 取回排队消息（真 server：app.js 的 user:takeQueued → message-queue.js 的 take()）。
+  socket.on('user:takeQueued', (payload, ack) => {
+    if (typeof ack !== 'function') return;
+    const entry = mockQueuedMessages.find(e => e.sessionId === payload?.sessionId && e.clientMessageId === payload?.clientMessageId);
+    if (!entry) { ack({ ok: false, error: 'not_found' }); return; }
+    const full = mockQueuedFull.get(entry.clientMessageId);
+    mockQueuedMessages = mockQueuedMessages.filter(e => e !== entry);
+    broadcastQueue();
+    const reply = () => ack({ ok: true, text: full.text, model: full.model, attachments: full.attachments });
+    if (mockQueueAckHold === 'take') { mockQueueHeldAcks.push(reply); return; }
+    reply();
+  });
+
   socket.on('user:interrupt', payload => {
     const { instanceId } = payload || {};
     const targetId = instanceId || viewingInstanceId;
@@ -7750,6 +8045,13 @@ io.on('connection', socket => {
     if (activeInst) {
       activeInst.aborted = true; // WS-008：令仍在跑的流式场景（如 test:stream-long）下个 delay 后提前退出，不再后台续发事件
       activeInst.state = 'idle';
+      if (mockQueueEnabled) {
+        activeInst.turnRunning = false;
+        for (const e of mockQueuedMessages) {
+          if (e.sessionId === activeInst.sessionId && e.state !== 'held') Object.assign(e, { state: 'held', reason: 'stopped', heldAt: Date.now() });
+        }
+        broadcastQueue();
+      }
       // O66：test:arm-outbox-turns 挂住的那一轮随停止结束（同真 server：中断后在途轮清零）
       if (outboxTurnOpen?.instanceId === targetId) {
         activeInst.turnRunning = false;
