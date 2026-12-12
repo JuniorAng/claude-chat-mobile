@@ -60,6 +60,7 @@ export function createFileBrowser(context, {
   confirmDiscardEdit = async () => true,
   createElement,
   haptic = () => {},
+  renderMarkdown = null, // 与消息正文同一份 marked + DOMPurify，见 renderContent 的 markdown 预览
 } = {}) {
   const dom = context.dom;
   const documentRef = context.dependencies.document || globalThis.document;
@@ -79,6 +80,7 @@ export function createFileBrowser(context, {
   let editMode = 'view';   // 'view' | 'editing'；离开 content 模式（back/loadContent 新文件）即复位
   let baseHash = null;     // files:write 的冲突基线——来自最近一次 browse:read 或 files:write 成功后的 contentHash
   let editOnDemand = false; // 行多的纯文本：查看留在 <pre>，点「编辑」才挂 CM（验收 O103，见 renderContent）
+  let markdownPreview = false; // content 视图当前是渲染后的 markdown（CM 未挂载），编辑/保存后回到这里
   let codeMirrorLoad = null; // CM 脚本的按需加载，见 loadCodeMirror
   let codeMirrorReady = false; // 整包（核心＋全部 mode）都执行完才算；核心先执行，全局在不等于 mode 到齐
   let targetLine = null;   // 文件链接带的行号，定位到后清掉
@@ -333,7 +335,7 @@ export function createFileBrowser(context, {
   function enterEditMode() {
     if (!cmInstance && editOnDemand && baseHash) {
       dom.fileBrowseBody.innerHTML = '';
-      mountCodeMirror('text/plain');
+      mountCodeMirror(cmModeForFileName(fileName) || 'text/plain');
     }
     if (!cmInstance || editMode !== 'view') return;
     haptic('tap');
@@ -350,7 +352,8 @@ export function createFileBrowser(context, {
     cmInstance?.setValue(contentText); // 撤销未保存的改动，回到加载/上次保存成功时的内容
     editMode = 'view';
     hideSaveError();
-    cmInstance?.setOption('readOnly', 'nocursor');
+    if (markdownPreview) renderMarkdownPreview();
+    else cmInstance?.setOption('readOnly', 'nocursor');
     syncEditButtons();
   }
 
@@ -372,7 +375,8 @@ export function createFileBrowser(context, {
       contentText = newContent; // 基线随保存前移：取消编辑不会丢刚保存成功的内容
       baseHash = response.contentHash;
       editMode = 'view';
-      cmInstance.setOption('readOnly', 'nocursor');
+      if (markdownPreview) renderMarkdownPreview();
+      else cmInstance.setOption('readOnly', 'nocursor');
       syncEditButtons();
     });
   }
@@ -391,6 +395,18 @@ export function createFileBrowser(context, {
     });
   }
 
+  // contentText 已经过注入的 renderMarkdown（marked + DOMPurify，含消息链路那套禁 label/form/style 的配置），
+  // 直接 innerHTML 是安全的。
+  function renderMarkdownPreview() {
+    if (!dom.fileBrowseBody) return;
+    dom.fileBrowseBody.innerHTML = '';
+    cmInstance = null;
+    const article = documentRef.createElement('div');
+    article.className = 'msg-body p-4'; // 复用消息正文的排版：serif 阅读字体、标题/列表/表格/代码块样式
+    article.innerHTML = renderMarkdown(contentText);
+    dom.fileBrowseBody.appendChild(article);
+  }
+
   // 目标行放到视口上方三分之一处，上文也看得到
   function scrollBodyTo(windowY) {
     const body = dom.fileBrowseBody;
@@ -401,6 +417,7 @@ export function createFileBrowser(context, {
     if (!dom.fileBrowseBody) return;
     dom.fileBrowseBody.innerHTML = '';
     cmInstance = null;
+    markdownPreview = false;
     editMode = 'view';
     editOnDemand = false;
     baseHash = contentHash || null;
@@ -411,6 +428,16 @@ export function createFileBrowser(context, {
     // 但能不能编辑只看 baseHash：这类文件「编辑」照给，点了才挂 CM——那时的逐行建 DOM 是用户要编辑才付的，
     // 而只是看一眼的不付（验收 O103：几 KB 的 .txt 因行多不能编辑，256KB 的 .js 却能）。
     const highlighted = cmModeForFileName(fileName);
+    // markdown 一次性读全时直接渲染成 HTML（读文档不该看源码）；带行号的链接定位、截断/分页仍走源码视图，
+    // 前者要按行滚动，后者渲染半篇没有意义。点「编辑」才挂 CM 显示源码，取消/保存后回到预览。
+    if (highlighted === 'text/markdown' && typeof renderMarkdown === 'function'
+      && !targetLine && !usedPagination && !truncated) {
+      markdownPreview = true;
+      editOnDemand = Boolean(baseHash) && typeof CodeMirror !== 'undefined';
+      renderMarkdownPreview();
+      syncEditButtons();
+      return;
+    }
     const plainOk = !highlighted && contentText.split('\n').length <= PLAIN_CM_MAX_LINES;
     const mime = !usedPagination && !truncated ? (highlighted || (plainOk ? 'text/plain' : null)) : null;
     if (mime && typeof CodeMirror !== 'undefined') {
@@ -464,6 +491,7 @@ export function createFileBrowser(context, {
   // 否则上一个文件的「编辑」按钮会残留可见在列表视图里，或误挂着已失效的 baseHash。
   function resetEditState() {
     cmInstance = null;
+    markdownPreview = false;
     editMode = 'view';
     editOnDemand = false;
     baseHash = null;

@@ -5208,6 +5208,7 @@ import { createKeyboardInset } from './app/keyboard-inset.js';
     }),
     createElement: el,
     haptic,
+    renderMarkdown: render,
   });
   const gitChanges = createGitChangesPanel(appContext, {
     createElement: el,
